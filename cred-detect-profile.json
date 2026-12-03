@@ -1,7 +1,7 @@
 {
-  "chat/main.go": {
+  "aig/main.go": {
     "SecrettakeFlag(": {
-      "File": "chat/main.go",
+      "File": "aig/main.go",
       "Line_no": [
         111,
         114,
