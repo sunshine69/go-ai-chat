@@ -12,7 +12,7 @@ path-exclude:
     - node_modules
     - \.terraform
     - \.env
-    - .*\.auto\.tfvars\..*
+    - (.*\.auto\.tfvars|.*tfstate.*)
     - \.aig.*
 profile: ""
 regexp: []
