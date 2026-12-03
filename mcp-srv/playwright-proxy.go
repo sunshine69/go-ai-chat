@@ -22,7 +22,7 @@ import (
 // param, etc.) have changed across releases before, and an unpinned version
 // can silently break this proxy on the next `npx` invocation. Bump this
 // deliberately after testing against the new version.
-const playwrightMCPVersion = "0.0.77"
+const playwrightMCPVersion = "0.0.86"
 
 type PlaywrightProxy struct {
 	cmd    *exec.Cmd

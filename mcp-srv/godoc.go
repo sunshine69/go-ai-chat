@@ -27,9 +27,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"strings"
+	"time"
 
+	"github.com/PuerkitoBio/goquery"
 	mcp "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
@@ -97,7 +102,7 @@ func registerGoDocTools(s *server.MCPServer, pw *PlaywrightProxy) {
 		mcp.NewTool("fetch_godoc_package",
 			mcp.WithDescription(
 				"Fetch Go package documentation from pkg.go.dev. "+
-					"Returns an overview, exported functions, types, and constants. "+
+					"Returns an overview, exported functions, types, constants and variables. "+
 					"If the result is large it is saved to a temp file and the path is returned "+
 					"so you can use text_toc / text_section / text_grep to extract what you need.",
 			),
@@ -109,7 +114,7 @@ func registerGoDocTools(s *server.MCPServer, pw *PlaywrightProxy) {
 				mcp.Description(`Module version tag, e.g. "v1.9.1". Omit for latest.`),
 			),
 			mcp.WithString("section",
-				mcp.Description(`Which section to return: "overview", "functions", "types", "constants", or "all" (default).`),
+				mcp.Description(`Which section to return: "overview", "functions", "types", "constants", "variables", or "all" (default).`),
 			),
 		),
 		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -153,6 +158,18 @@ func registerGoDocTools(s *server.MCPServer, pw *PlaywrightProxy) {
 			pkgPath := req.GetString("package_path", "")
 			symbol := req.GetString("symbol", "")
 			version := req.GetString("version", "")
+			// When no symbol is given, callers sometimes fold it into the import
+			// path ("net/http.Client.Do"). Split it out rather than requesting a
+			// URL that cannot exist. Only then — a dotted import path like
+			// "github.com/x/y.v2" must stay intact when both args are supplied.
+			if symbol == "" {
+				if path, ver, sym := parseSymbolURL(pkgPath); sym != "" {
+					pkgPath, symbol = path, sym
+					if version == "" {
+						version = ver
+					}
+				}
+			}
 			if pkgPath == "" || symbol == "" {
 				return toolErr("package_path and symbol are required"), nil
 			}
@@ -205,6 +222,70 @@ func registerGoDocTools(s *server.MCPServer, pw *PlaywrightProxy) {
 }
 
 // ── URL helper ────────────────────────────────────────────────────────────────
+
+// searchURL builds a pkg.go.dev package-search URL. The query is form-encoded
+// (spaces to "+", metacharacters percent-escaped) so that text like "c++" or
+// "redis/v9" stays literal query text instead of leaking in as extra URL
+// parameters.
+func searchURL(query string) string {
+	return fmt.Sprintf("%s/search?q=%s&m=package", pkgBase, url.QueryEscape(query))
+}
+
+// parseSymbolURL splits a "pkg.go.dev/<path>@<version>#<symbol>" URL back into
+// its parts.
+//
+// Import paths contain dots ("github.com/gin-gonic/gin") and versions contain
+// dots ("go1.23.4"), so a dot is only a symbol boundary when it follows the
+// last '/' (or the '@') and the segment after it starts with a letter. That
+// keeps "github.com/..." intact, keeps "net/http@go1.23.4" a pure version, and
+// still resolves "net/http.Client.Do" and "gin.Engine.ServeHTTP".
+func parseSymbolURL(path string) (importPath, version, symbol string) {
+	importPath = path
+	if idx := strings.Index(path, "#"); idx != -1 {
+		symbol = strings.Trim(path[idx+1:], ".")
+		path = path[:idx]
+	}
+
+	if idx := strings.Index(path, "@"); idx != -1 {
+		rest := path[idx+1:]
+		if dot := symbolBoundary(rest, 0); dot != -1 {
+			version, symbol = rest[:dot], strings.Trim(rest[dot+1:], ".")
+		} else {
+			version = rest
+		}
+		path = path[:idx]
+	} else {
+		if dot := symbolBoundary(path, strings.LastIndexByte(path, '/')); dot != -1 {
+			symbol = strings.Trim(path[dot+1:], ".")
+			path = path[:dot]
+		}
+	}
+
+	// "net/http." is a trailing dot, not a symbol.
+	path = strings.TrimSuffix(path, ".")
+	if symbol == "" {
+		return path, version, ""
+	}
+	return path, version, symbol
+}
+
+// symbolBoundary returns the index of the dot that starts a symbol in s, or -1.
+// after is the index of the last '/' that must precede the dot; pass -1 when
+// there is no path prefix to protect (a version string).
+func symbolBoundary(s string, after int) int {
+	for i := after + 1; i < len(s); i++ {
+		if s[i] != '.' {
+			continue
+		}
+		if i+1 >= len(s) {
+			return -1
+		}
+		if c := s[i+1]; (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			return i
+		}
+	}
+	return -1
+}
 
 func pkgURL(path, version string) string {
 	if version != "" {
@@ -297,13 +378,21 @@ func extractEvalResult(raw string) string {
 
 // ── fetchGoDocPackage ─────────────────────────────────────────────────────────
 
-// pkgDocResult mirrors the JSON object returned by the in-browser JS snippet.
+// docItem is one declaration extracted from a package page.
+type docItem struct {
+	Name string `json:"name"`
+	Sig  string `json:"sig"`
+	Body string `json:"body"`
+}
+
 type pkgDocResult struct {
-	ImportPath string `json:"importPath"`
-	Overview   string `json:"overview"`
-	Functions  string `json:"functions"`
-	Types      string `json:"types"`
-	Constants  string `json:"constants"`
+	ImportPath string    `json:"importPath"`
+	Missing    bool      `json:"missing"`
+	Overview   string    `json:"overview"`
+	Functions  []docItem `json:"functions"`
+	Types      []docItem `json:"types"`
+	Constants  []docItem `json:"constants"`
+	Variables  []docItem `json:"variables"`
 }
 
 func fetchGoDocPackage(_ context.Context, pw *PlaywrightProxy, pkgPath, version, section string) (string, error) {
@@ -313,21 +402,63 @@ func fetchGoDocPackage(_ context.Context, pw *PlaywrightProxy, pkgPath, version,
 	}
 
 	// Single JS call; returns a proper JSON object so we can use encoding/json.
+	//
+	// pkg.go.dev markup (verified against a live /net/http page): the four
+	// sections are <section class="Documentation-overview|functions|types|
+	// constants">, and the items inside them are divs named
+	// Documentation-function / Documentation-type / Documentation-typeMethod /
+	// Documentation-typeFunc / Documentation-typeConstant /
+	// Documentation-typeVariable. There is NO bare ".Documentation-method" or
+	// ".Documentation-constant" class, which is why the constants section used
+	// to come back empty.
+	//
+	// Each item is emitted as a markdown heading so text_toc/text_section can
+	// navigate the (often 100 KB+) dump; innerText alone flattened every name
+	// into one blob.
 	const script = `
 (function() {
-  function text(sel) {
-    return Array.from(document.querySelectorAll(sel))
-      .map(el => el.innerText.trim())
-      .filter(Boolean)
-      .join('\n\n');
+  function heading(el) {
+    var h = el.querySelector('h2, h3, h4');
+    if (!h) return '';
+    var id = h.id || el.id || '';
+    if (!id) {
+      var link = h.querySelector('a[href^="#"]');
+      if (link) id = link.getAttribute('href').slice(1);
+    }
+    return id;
   }
-  var repo = document.querySelector('.UnitMeta-repo a');
+		// Returns {name, sig, body} per item; Go renders the markdown fence,
+		// so the JS never embeds backticks (illegal inside a Go raw string).
+		function items(containerSel, itemSel) {
+			var out = [];
+			Array.from(document.querySelectorAll(containerSel + ' ' + itemSel)).forEach(function(el) {
+				var pre = el.querySelector('pre');
+				var sig = pre ? pre.innerText.trim() : '';
+				var body = Array.from(el.querySelectorAll('p'))
+							 .map(function(p) { return p.innerText.trim(); })
+							 .filter(Boolean)
+							 .join('\n\n');
+				if (!sig && !body) return;
+				out.push({ name: heading(el), sig: sig, body: body });
+			});
+			return out;
+		}
+  // The canonical import path lives on the "copy path" button, not the repo
+  // link (which points at the VCS URL).
+  var cp = document.querySelector('.UnitHeader-titleHeading.js-stickyHeader .go-Clipboard, .go-Clipboard[data-to-copy]');
+  var importPath = cp ? cp.getAttribute('data-to-copy') : '';
+  var missing = /No documentation|not found|no such package/i.test(
+    (document.querySelector('.go-Main-message') || document.body).innerText
+  ) && !document.querySelector('.Documentation-content');
   return JSON.stringify({
-    importPath: repo ? repo.innerText.trim() : '',
-    overview:   text('.Documentation-overview p'),
-    functions:  text('.Documentation-function'),
-    types:      text('.Documentation-type'),
-    constants:  text('.Documentation-constant'),
+    importPath: importPath || '',
+    missing:    missing,
+    overview:   (document.querySelector('.Documentation-overview') || {}).innerText || '',
+    functions:  items('.Documentation-functions', '.Documentation-function'),
+    types:      items('.Documentation-types',
+                      '.Documentation-type, .Documentation-typeMethod, .Documentation-typeFunc, .Documentation-typeConstant, .Documentation-typeVariable'),
+    constants:  items('.Documentation-constants', '.Documentation-declaration'),
+    variables:  items('.Documentation-variables', '.Documentation-declaration'),
   });
 })()`
 
@@ -342,40 +473,112 @@ func fetchGoDocPackage(_ context.Context, pw *PlaywrightProxy, pkgPath, version,
 		return "", fmt.Errorf("parse doc JSON: %w (raw: %.200s)", err, raw)
 	}
 
+	return renderPackageDoc(doc, pkgPath, section, url)
+}
+
+// renderPackageDoc lays out a scraped package page as markdown.
+//
+// An empty result is returned as an error rather than a "No X documentation
+// found" string: callers (and the agent reading the tool output) treat a
+// returned dump as success, so a false negative here reads as "the package has
+// no constants" instead of "the scrape found nothing".
+func renderPackageDoc(doc pkgDocResult, pkgPath, section, url string) (string, error) {
+	if doc.Missing || (doc.Overview == "" && len(doc.Functions) == 0 &&
+		len(doc.Types) == 0 && len(doc.Constants) == 0 && len(doc.Variables) == 0) {
+		return "", fmt.Errorf("no documentation found for %q at %s", pkgPath, url)
+	}
 	if doc.ImportPath == "" {
 		doc.ImportPath = pkgPath
 	}
 
-	header := fmt.Sprintf("# %s\n\nimport \"%s\"\n\nSource: %s", pkgPath, doc.ImportPath, url)
+	header := fmt.Sprintf("# %s\n\nimport %q\n\nSource: %s", pkgPath, doc.ImportPath, url)
 
 	var parts []string
 	if section == "overview" || section == "all" {
-		if doc.Overview != "" {
-			parts = append(parts, header+"\n\n"+doc.Overview)
+		ov := stripHeaderNoise(doc.Overview)
+		if ov != "" {
+			parts = append(parts, header+"\n\n"+ov)
 		} else {
 			parts = append(parts, header)
 		}
 	}
-	if section == "functions" || section == "all" {
-		if doc.Functions != "" {
-			parts = append(parts, "## Functions\n\n"+doc.Functions)
+	for _, s := range []struct {
+		name  string
+		items []docItem
+	}{
+		{"Functions", doc.Functions},
+		{"Types", doc.Types},
+		{"Constants", doc.Constants},
+		{"Variables", doc.Variables},
+	} {
+		if section != "all" && section != strings.ToLower(s.name) {
+			continue
 		}
-	}
-	if section == "types" || section == "all" {
-		if doc.Types != "" {
-			parts = append(parts, "## Types\n\n"+doc.Types)
+		// A requested section that is present in the page but yielded no items
+		// must still be reported, otherwise "constants" is indistinguishable
+		// from "not fetched".
+		if len(s.items) == 0 {
+			if section == strings.ToLower(s.name) {
+				parts = append(parts, fmt.Sprintf("## %s\n\nNo %s found in %s.", s.name, strings.ToLower(s.name), pkgPath))
+			}
+			continue
 		}
-	}
-	if section == "constants" || section == "all" {
-		if doc.Constants != "" {
-			parts = append(parts, "## Constants\n\n"+doc.Constants)
-		}
+		parts = append(parts, fmt.Sprintf("## %s\n\n%s", s.name, renderDocItems(s.items)))
 	}
 
 	if len(parts) == 0 {
-		return fmt.Sprintf("No documentation found for %s.", pkgPath), nil
+		return "", fmt.Errorf("unknown section %q (want overview, functions, types, constants or all)", section)
 	}
 	return strings.Join(parts, "\n\n---\n\n"), nil
+}
+
+// stripHeaderNoise removes the chrome pkg.go.dev renders inside
+// .Documentation-overview: the repeated unit header ("net/http" followed by an
+// `import "net/http"` line) and the "Details" sidebar (valid go.mod, expanded
+// imports, module info), which is navigation rather than documentation.
+func stripHeaderNoise(s string) string {
+	s = strings.TrimSpace(s)
+
+	// The Details block is a sidebar; everything after it is not prose.
+	for _, marker := range []string{"\nDetails\n", "\nDetails \n"} {
+		if i := strings.Index(s, marker); i >= 0 {
+			s = strings.TrimSpace(s[:i])
+			break
+		}
+	}
+
+	// pkg.go.dev renders the unit header inside the overview section: the import
+	// path as a heading, then an `import "path"` line. Both are chrome — we emit
+	// our own header — so the block is dropped when present.
+	lines := strings.Split(s, "\n")
+	for i, l := range lines {
+		if strings.HasPrefix(strings.TrimSpace(l), "import \"") {
+			// Drop lines 0..i (the heading copy and the import line).
+			lines = lines[i+1:]
+			break
+		}
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+// renderDocItems turns the extracted declarations into markdown: a heading per
+// symbol (so text_toc / text_section can navigate a 100 KB+ dump) with the
+// signature in a go fence and the doc prose underneath.
+func renderDocItems(items []docItem) string {
+	var b strings.Builder
+	for _, it := range items {
+		if it.Name != "" {
+			fmt.Fprintf(&b, "### %s\n\n", it.Name)
+		}
+		if it.Sig != "" {
+			fmt.Fprintf(&b, "```go\n%s\n```\n\n", it.Sig)
+		}
+		if it.Body != "" {
+			b.WriteString(it.Body)
+			b.WriteString("\n\n")
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // ── fetchGoDocSymbol ──────────────────────────────────────────────────────────
@@ -396,12 +599,25 @@ func fetchGoDocSymbol(_ context.Context, pw *PlaywrightProxy, pkgPath, symbol, v
 (function() {
   var anchor = document.getElementById(%q);
   if (!anchor) return JSON.stringify({found: false, sig: '', body: ''});
+  // Methods and type-level constants/variables/functions are rendered as
+  // Documentation-typeMethod / -typeFunc / -typeConstant / -typeVariable, and
+  // package constants and variables live inside a shared
+  // Documentation-declaration block, so those have to be considered too.
   var section = anchor.closest(
-    '.Documentation-function, .Documentation-type, .Documentation-method, .Documentation-constant'
+    '.Documentation-function, .Documentation-type, .Documentation-typeMethod, ' +
+    '.Documentation-typeFunc, .Documentation-typeConstant, .Documentation-typeVariable, ' +
+    '.Documentation-declaration'
   );
   if (!section) return JSON.stringify({found: false, sig: '', body: ''});
-  var pre = section.querySelector('pre');
-  var sig  = pre ? pre.innerText.trim() : '';
+  var sig;
+  if (anchor.tagName !== 'H2' && anchor.tagName !== 'H3' && anchor.tagName !== 'H4') {
+    // Fields, package constants and variables are inline <span> anchors inside
+    // a shared declaration <pre>; only their own line is relevant.
+    sig = anchor.innerText.trim();
+  } else {
+    var pre = section.querySelector('pre');
+    sig = pre ? pre.innerText.trim() : '';
+  }
   var body = Array.from(section.querySelectorAll('p'))
                .map(function(p){ return p.innerText.trim(); })
                .filter(Boolean)
@@ -419,8 +635,11 @@ func fetchGoDocSymbol(_ context.Context, pw *PlaywrightProxy, pkgPath, symbol, v
 	if err := json.Unmarshal([]byte(raw), &sym); err != nil {
 		return "", fmt.Errorf("parse symbol JSON: %w (raw: %.200s)", err, raw)
 	}
+	// A missing anchor is an error, not a successful dump: a returned string
+	// reads to the caller as documentation, which hides the typo or the removed
+	// symbol.
 	if !sym.Found {
-		return fmt.Sprintf("Symbol %q not found in %s.", symbol, pkgPath), nil
+		return "", fmt.Errorf("symbol %q not found in %s (no such anchor at %s)", symbol, pkgPath, url)
 	}
 
 	var sb strings.Builder
@@ -442,38 +661,108 @@ type searchEntry struct {
 	Synopsis string `json:"synopsis"`
 }
 
-func searchGoDocs(_ context.Context, pw *PlaywrightProxy, query string, limit int) (string, error) {
-	encoded := strings.NewReplacer(" ", "+", "&", "%26", "=", "%3D").Replace(query)
-	url := fmt.Sprintf("%s/search?q=%s&m=package", pkgBase, encoded)
-	if err := navigate(pw, url); err != nil {
-		return "", fmt.Errorf("navigate to search: %w", err)
-	}
+// godocHTTPClient fetches pkg.go.dev pages through the same firewall as every
+// other outbound request in this process.
+var godocHTTPClient = guardedClientWithTimeout(30 * time.Second)
 
-	script := fmt.Sprintf(`
-(function() {
-  var items = Array.from(document.querySelectorAll('.SearchSnippet')).slice(0, %d);
-  return JSON.stringify(items.map(function(el) {
-    var link     = el.querySelector('.SearchSnippet-header a');
-    var synopsis = el.querySelector('.SearchSnippet-synopsis');
-    return {
-      name:     link     ? link.innerText.trim()                        : '',
-      path:     link     ? link.getAttribute('href').replace(/^\//, '') : '',
-      synopsis: synopsis ? synopsis.innerText.trim()                    : '',
-    };
-  }));
-})()`, limit)
-
-	raw, err := evaluate(pw, script)
+// fetchSearchPage retrieves a pkg.go.dev search page with plain HTTP instead of
+// driving a browser: the search page is fully server-rendered, and the browser
+// round-trip was both slower and (see git history) the source of a selector
+// mismatch that made every query return zero results.
+func fetchSearchPage(ctx context.Context, pageURL string) (*goquery.Document, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
 	if err != nil {
-		return "", fmt.Errorf("evaluate: %w", err)
+		return nil, fmt.Errorf("build request: %w", err)
 	}
-	raw = unwrapPlaywrightString(raw)
 
+	resp, err := godocHTTPClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch %s: %w", pageURL, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 500))
+		return nil, fmt.Errorf("unexpected status %d fetching %s: %s", resp.StatusCode, pageURL, string(body))
+	}
+
+	doc, err := goquery.NewDocumentFromReader(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("parse search HTML from %s: %w", pageURL, err)
+	}
+	return doc, nil
+}
+
+func searchGoDocs(ctx context.Context, _ *PlaywrightProxy, query string, limit int) (string, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+
+	pageURL := searchURL(query)
+	doc, err := fetchSearchPage(ctx, pageURL)
+	if err != nil {
+		return "", err
+	}
+
+	// pkg.go.dev caps a search page at 25 snippets, so hitting the requested
+	// limit means there may be more results we could not fetch.
+	return renderSearchResults(query, parseSearchHTML(doc, limit), limit), nil
+}
+
+// parseSearchHTML pulls the snippets out of a pkg.go.dev search page.
+//
+// pkg.go.dev renders one <div class="SearchSnippet"> per hit. The title lives
+// in .SearchSnippet-headerContainer (an <h2><a href="/path">), and the blurb in
+// .SearchSnippet-synopsis. The old code looked for ".SearchSnippet-header", a
+// class that does not exist in this markup — which is why every query came back
+// empty. Kept pure so it can be tested against a saved page.
+func parseSearchHTML(doc *goquery.Document, limit int) []searchEntry {
 	var entries []searchEntry
-	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
-		return "", fmt.Errorf("parse search JSON: %w (raw: %.200s)", err, raw)
-	}
+	doc.Find(".SearchSnippet").Each(func(i int, s *goquery.Selection) {
+		if len(entries) >= limit {
+			return
+		}
 
+		link := s.Find(".SearchSnippet-headerContainer a").First()
+		href, ok := link.Attr("href")
+		if !ok {
+			// Fall back to any anchor in the snippet header.
+			link = s.Find("h2 a").First()
+			href, ok = link.Attr("href")
+		}
+		if !ok {
+			return
+		}
+
+		// "?m=package" and ranking metadata are not part of the import path;
+		// an "@v1.2.3" suffix is, so it is kept.
+		path := strings.TrimPrefix(href, "/")
+		if idx := strings.Index(path, "?"); idx != -1 {
+			path = path[:idx]
+		}
+
+		// The anchor's text also contains the "(import path)" chip rendered by
+		// .SearchSnippet-header-path; drop it so the name is just the package
+		// name.
+		link.Find(".SearchSnippet-header-path").Remove()
+		name := strings.TrimSpace(link.Text())
+		if name == "" {
+			name = path
+		}
+
+		synopsis := strings.TrimSpace(s.Find(".SearchSnippet-synopsis").First().Text())
+
+		entries = append(entries, searchEntry{
+			Name:     strings.ReplaceAll(name, "\n", " "),
+			Path:     path,
+			Synopsis: synopsis,
+		})
+	})
+
+	return entries
+}
+
+func renderSearchResults(query string, entries []searchEntry, limit int) string {
 	var lines []string
 	for _, e := range entries {
 		if e.Name == "" && e.Path == "" {
@@ -487,9 +776,14 @@ func searchGoDocs(_ context.Context, pw *PlaywrightProxy, query string, limit in
 	}
 
 	if len(lines) == 0 {
-		return fmt.Sprintf("No results found for %q.", query), nil
+		return fmt.Sprintf("No results found for %q.", query)
 	}
-	return fmt.Sprintf("# Search results for %q\n\n%s", query, strings.Join(lines, "\n\n")), nil
+
+	out := fmt.Sprintf("# Search results for %q\n\n%s", query, strings.Join(lines, "\n\n"))
+	if len(lines) == limit {
+		out += fmt.Sprintf("\n\n(Truncated at %d results — raise `limit` for more.)", limit)
+	}
+	return out
 }
 
 // ── unwrapPlaywrightString ────────────────────────────────────────────────────
