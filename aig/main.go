@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -240,6 +241,7 @@ func handleNonInteractive(config *Config) (runmode string) {
 
 			userMsg := buildUserMessage(question, inlineContent)
 
+			baseLen := len(history)
 			history = append(history, Message{Role: "user", Content: userMsg})
 			sessionStats.BeginInteraction()
 			ans, thinking, l_history, err := askAI(ctx, *config, history, true)
@@ -249,6 +251,15 @@ func handleNonInteractive(config *Config) (runmode string) {
 
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "\n❌ End Turn Error: %v\n", err)
+				// Ctrl-C here used to discard the question outright. Keep it plus
+				// the partial answer/reasoning in the in-memory history so a chained
+				// /ask or /repl still sees what was asked; one-shot mode writes no
+				// context file. A turn that produced nothing is rolled back.
+				if turnProducedSomething(ans, thinking, ctx.Err() != nil) {
+					commitInterruptedTurn(&history, l_history, ans, thinking, false)
+				} else {
+					rollbackFailedTurn(&history, l_history, baseLen)
+				}
 				return
 			}
 			history = append(l_history, Message{
@@ -256,6 +267,11 @@ func handleNonInteractive(config *Config) (runmode string) {
 				Content:  ans,
 				Thinking: thinking,
 			})
+			if config.ContextLimit > 0 && shouldTrim(*config, contextSize(history), false, false) {
+				fmt.Fprintf(os.Stderr, "📊 History ~%d tokens over limit %d — compressing…\n",
+					contextSize(history), config.ContextLimit)
+				history = trimContext(ctx, *config, history)
+			}
 
 		default:
 			var cmdArgs []string
@@ -376,17 +392,22 @@ func runREPLWithShell(history *[]Message, shell *readline.Shell, histFile string
 			currentContextPath = filepath.Join(homeDir, ".aig", newContextName)
 		}
 
+		baseLen := len(*history)
 		*history = append(*history, Message{Role: "user", Content: userMsg})
 		sessionStats.BeginInteraction()
 		defer sessionStats.EndInteraction()
 		ans, thinking, l_history, err := askAI(ctx, *config, *history, false)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			*history = l_history[:len(l_history)-1]
-			return
-		}
-
-		if ctx.Err() != nil {
+			// Ctrl-C must not throw the turn away: keep the question plus whatever
+			// the model already said and thought, and save it now so it survives a
+			// quit and resume. A failure that produced nothing is rolled back so a
+			// retry starts from a clean context.
+			if turnProducedSomething(ans, thinking, ctx.Err() != nil) {
+				commitInterruptedTurn(history, l_history, ans, thinking, true)
+			} else {
+				rollbackFailedTurn(history, l_history, baseLen)
+			}
 			return
 		}
 
@@ -395,6 +416,15 @@ func runREPLWithShell(history *[]Message, shell *readline.Shell, histFile string
 			Content:  ans,
 			Thinking: thinking,
 		})
+
+		// End-of-turn compression: askAI trims only its own working copy, so the
+		// final answer it just appended can push the persisted history past the
+		// limit and it would be saved oversized. Check after every turn.
+		if config.ContextLimit > 0 && shouldTrim(*config, contextSize(*history), false, false) {
+			fmt.Fprintf(os.Stderr, "📊 History ~%d tokens over limit %d — compressing…\n",
+				contextSize(*history), config.ContextLimit)
+			*history = trimContext(ctx, *config, *history)
+		}
 
 		if err := saveHistory(); err != nil {
 			fmt.Fprintf(os.Stderr, "⚠️  Could not save history: %v\n", err)
@@ -406,6 +436,12 @@ func runREPLWithShell(history *[]Message, shell *readline.Shell, histFile string
 		line, err := shell.Readline()
 		if err != nil {
 			// io.EOF == Ctrl-D, readline.ErrInterrupt == Ctrl-C
+			if errors.Is(err, readline.ErrInterrupt) {
+				// Ctrl-C on an empty prompt just drops the line — it should not
+				// quit the REPL (the turn above is saved as it is interrupted).
+				fmt.Fprintln(os.Stderr)
+				continue
+			}
 			fmt.Fprintln(os.Stderr)
 			break
 		}
@@ -1594,13 +1630,18 @@ func runREPLFallback(history *[]Message) {
 		}
 
 		ctx := context.Background()
+		baseLen := len(*history)
 		*history = append(*history, Message{Role: "user", Content: userMsg})
 		sessionStats.BeginInteraction()
 		ans, thinking, l_history, err := askAI(ctx, *config, *history, false)
 		sessionStats.EndInteraction()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			*history = l_history[:len(l_history)-1]
+			if turnProducedSomething(ans, thinking, ctx.Err() != nil) {
+				commitInterruptedTurn(history, l_history, ans, thinking, true)
+			} else {
+				rollbackFailedTurn(history, l_history, baseLen)
+			}
 			continue
 		}
 		*history = append(l_history, Message{
@@ -1608,5 +1649,10 @@ func runREPLFallback(history *[]Message) {
 			Content:  ans,
 			Thinking: thinking,
 		})
+		if config.ContextLimit > 0 && shouldTrim(*config, contextSize(*history), false, false) {
+			fmt.Fprintf(os.Stderr, "📊 History ~%d tokens over limit %d — compressing…\n",
+				contextSize(*history), config.ContextLimit)
+			*history = trimContext(ctx, *config, *history)
+		}
 	}
 }

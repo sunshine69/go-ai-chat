@@ -32,6 +32,7 @@ var lastRequestWasTruncated bool
 // assistant tool_call message was not preserved (e.g. it was summarised
 // away). Orphan tool messages make the API reject the whole payload.
 func dropLeadingToolMsgs(msgs []Message) []Message {
+	quiet := trimQuietOrphanWarnings
 	i := 0
 	for i < len(msgs) && msgs[i].Role == "tool" {
 		i++
@@ -39,8 +40,44 @@ func dropLeadingToolMsgs(msgs []Message) []Message {
 	if i == 0 {
 		return msgs
 	}
-	fmt.Fprintf(os.Stderr, "⚠️  Dropping %d orphan tool-result message(s) at the head of the kept context\n", i)
+	if !quiet {
+		fmt.Fprintf(os.Stderr, "⚠️  Dropping %d orphan tool-result message(s) at the head of the kept context\n", i)
+	}
 	return msgs[i:]
+}
+
+// trimQuietOrphanWarnings is set while a trim loop runs so the drop loop does
+// not print the same orphan warning once per dropped unit.
+var trimQuietOrphanWarnings bool
+
+// shouldTrim decides whether the context is compressed before the next
+// request. The check runs at the top of every turn — after the previous turn
+// appended its assistant reply and tool results — so growth is caught as soon
+// as it crosses the limit.
+//
+//   - ContextLimit == 0 → compression is off; only the reactive overflow path
+//     (lastRequestWasTruncated) can trigger a trim.
+//   - Over the limit → always trim.
+//   - foundAndExecToolCall relaxes the threshold to CtxOverSizeAllowed so the
+//     model keeps full tool results during a tool burst, but only while that
+//     budget is unspent: past the ceiling the normal limit applies again. The
+//     old code only trimmed at the burst ceiling, so any turn with a successful
+//     tool call suppressed compression all the way up to 2× CONTEXT_LIMIT.
+func shouldTrim(config Config, estTokens int, foundAndExecToolCall, truncated bool) bool {
+	if config.ContextLimit <= 0 {
+		return false
+	}
+	ceiling := config.ContextLimit
+	if foundAndExecToolCall && config.CtxOverSizeAllowed > ceiling {
+		ceiling = config.CtxOverSizeAllowed
+	}
+	// A cut-off generation means the backend ran out of room. That overrides
+	// the tool-burst allowance — but only when the estimate corroborates it,
+	// so a plain max_tokens cutoff on a small context is not trimmed.
+	if truncated {
+		return estTokens >= config.ContextLimit
+	}
+	return estTokens >= ceiling
 }
 
 // askAI — streams the response; if MCP is active, injects tools and handles
@@ -62,19 +99,31 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 			workingMsgs = trimContext(ctx, config, workingMsgs)
 			fmt.Fprintln(os.Stderr, "done")
 		}
-		currentEstToken := estimateTokens(workingMsgs)
-		// If we found tools call we dont check the context to avoid losing information
-		// but it still needs to be smaller than ctxOverSizeAllowed.
-		if config.ContextLimit > 0 && (!foundAndExecToolCall || currentEstToken >= config.CtxOverSizeAllowed) {
-			if currentEstToken >= config.ContextLimit {
-				_trimContext()
-			}
+		currentEstToken := contextSize(workingMsgs)
+
+		// Reactive trim when no limit is configured: the backend told us the
+		// previous request overflowed, so compress before sending again.
+		if config.ContextLimit <= 0 && lastRequestWasTruncated {
+			lastRequestWasTruncated = false
+			fmt.Fprintf(os.Stderr, "📊 Backend reported overflow: ~%d tokens (no limit set). Trimming context... ", currentEstToken)
+			workingMsgs = trimContext(ctx, config, workingMsgs)
+			fmt.Fprintln(os.Stderr, "done")
+		}
+
+		if shouldTrim(config, currentEstToken, foundAndExecToolCall, lastRequestWasTruncated) {
+			_trimContext()
+			// The overflow signal is spent: trimming once is enough.
+			lastRequestWasTruncated = false
 		}
 		// Timestamp each AI model turn so the user can see how long each
 		// round-trip took (thinking → response → tool execution → response).
 		log.Printf("━━━ AI turn start ━━━")
 
 		content, thinking, toolCalls, err := streamOnce(ctx, config, workingMsgs, false)
+		if err == nil {
+			// This request fit, so the reactive overflow signal is spent.
+			lastRequestWasTruncated = false
+		}
 
 		// If streamOnce failed with a recoverable error (nudge-loop, cutoff…)
 		// we still want a final timestamp on the last turn it produced.
@@ -113,6 +162,11 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 				fmt.Fprintf(os.Stderr, "\n> ⚠️  [DEBUG] Get inside. ctx.Err: %v\n", ctx.Err())
 				if needTrimCtx {
 					fmt.Fprintln(os.Stderr, "\n> 🔁 [System Nudge]: Stream stalled mid-generation due to context nearly full — reconnecting and resuming...")
+					// Remember the overflow so the check at the top of the loop
+					// compresses again on the next iteration (this is what
+					// lastRequestWasTruncated was declared for — it was never
+					// assigned, so that branch never ran).
+					lastRequestWasTruncated = true
 					_trimContext()
 					remindAiFunc("Your context size is nearly full causing instability. Carefull when reading large files or thinking for too long. Need more action. Continue.")
 					continue

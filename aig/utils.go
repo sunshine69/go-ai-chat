@@ -206,7 +206,10 @@ func generateContextName(base string) string {
 	return fmt.Sprintf("%s_%s.json", timestamp, safeBase)
 }
 
-func saveHistory() error {
+// saveHistoryOf writes msgs to the current context file. Persisting the slice
+// that was handed in — rather than the package-level history — is what lets a
+// caller save its own local copy (see commitInterruptedTurn).
+func saveHistoryOf(msgs []Message) error {
 	if currentContextPath == "" {
 		return fmt.Errorf("no context path set — cannot save history")
 	}
@@ -214,12 +217,16 @@ func saveHistory() error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	h := History{History: history}
+	h := History{History: msgs}
 	data, err := json.MarshalIndent(h, "", "  ")
 	if err != nil {
 		return err
 	}
 	return os.WriteFile(currentContextPath, data, 0600)
+}
+
+func saveHistory() error {
+	return saveHistoryOf(history)
 }
 
 // getLatestContextPath returns the path to the most recent context file

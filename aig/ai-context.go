@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -22,19 +24,8 @@ func printContextSummary(msgs []Message) {
 	fmt.Fprintln(os.Stderr, strings.Repeat("─", 72))
 
 	for i, m := range msgs {
-		// Reuse the existing per-message token logic from estimateTokens.
-		tokens := 4
-		switch v := m.Content.(type) {
-		case string:
-			tokens += len(v) / 4
-		case []ContentPart:
-			for _, p := range v {
-				tokens += len(p.Text) / 4
-			}
-		}
-		for _, tc := range m.ToolCalls {
-			tokens += len(tc.Function.Arguments) / 4
-		}
+		// Reuse the existing per-message token logic from contextSize.
+		tokens := contextSize([]Message{m})
 
 		// Build a one-line preview: tool call names take priority over text.
 		preview := extractText(m)
@@ -57,8 +48,13 @@ func printContextSummary(msgs []Message) {
 	fmt.Fprintf(os.Stderr, "%-4s  %-10s  %-7d\n\n", "tot", "", total)
 }
 
-// estimateTokens gives a fast token count estimate (chars/4 is the standard rule of thumb).
-func estimateTokens(msgs []Message) int {
+// contextSize estimates the token cost of the payload exactly as it will be
+// sent to the API. The old estimate counted only Content and tool arguments,
+// so assistant reasoning (Message.Thinking — serialized and replayed on every
+// turn, and usually the largest part of the history) and tool call names were
+// invisible: on a reasoning model the real request blew past CONTEXT_LIMIT
+// while the estimate stayed under it, so the auto-compression never fired.
+func contextSize(msgs []Message) int {
 	total := 0
 	for _, m := range msgs {
 		switch v := m.Content.(type) {
@@ -68,8 +64,15 @@ func estimateTokens(msgs []Message) int {
 			for _, p := range v {
 				total += len(p.Text) / 4
 			}
+		default:
+			// Multimodal / structured content: estimate from its JSON form.
+			if b, err := json.Marshal(v); err == nil {
+				total += len(b) / 4
+			}
 		}
+		total += len(m.Thinking) / 4
 		for _, tc := range m.ToolCalls {
+			total += len(tc.Function.Name) / 4
 			total += len(tc.Function.Arguments) / 4
 		}
 		total += 4
@@ -77,9 +80,17 @@ func estimateTokens(msgs []Message) int {
 	return total
 }
 
+// estimateTokens gives a fast token count estimate (chars/4 is the standard rule of thumb).
+func estimateTokens(msgs []Message) int {
+	return contextSize(msgs)
+}
+
 const (
-	keepHead = 0  // first N non-system messages to always preserve verbatim
-	keepTail = 12 // last N messages to always preserve verbatim (5 pairs)
+	// keepHead: first N non-system messages preserved verbatim — the original
+	// user request, so the task itself is never summarised away.
+	keepHead = 1
+	// keepTail: last N messages preserved verbatim (~5 tool-call pairs).
+	keepTail = 12
 )
 
 // trimContext compresses the middle of the conversation when the token budget
@@ -100,7 +111,7 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 	// trim after a truncation), aim for ~60% of the current size.
 	target := cfg.ContextLimit / 2
 	if target <= 0 {
-		target = estimateTokens(msgs) * 3 / 5
+		target = contextSize(msgs) * 3 / 5
 	}
 
 	dropOldest := func() []Message {
@@ -108,10 +119,13 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 		// to make room. Never the newest one: that is the user's current
 		// request and dropping it loses the task itself.
 		trimmed := concat(system, rest)
-		for estimateTokens(trimmed) > target && len(trimmed) > len(system)+1 {
-			trimmed = append(trimmed[:len(system)], trimmed[len(system)+1:]...)
+		quiet := trimQuietOrphanWarnings
+		trimQuietOrphanWarnings = true
+		for contextSize(trimmed) > target && len(trimmed) > len(system)+1 {
+			trimmed = dropOldestUnit(trimmed, len(system))
 		}
-		return trimmed
+		trimQuietOrphanWarnings = quiet
+		return truncateToTarget(trimmed, target)
 	}
 
 	if len(rest) <= keepHead+keepTail {
@@ -148,17 +162,23 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 	// the summarized middle instead of being preserved verbatim.
 	trimmed := concat(system, head, []Message{summaryMsg}, tail)
 
-	// Progressive fallback: if still over target, drop pairs from the
-	// older end of tail — never touch system, head, or the last 2 messages.
-	for estimateTokens(trimmed) > target && len(tail) > 2 {
-		tail = tail[2:]
-		tail = dropLeadingToolMsgs(tail)
+	// Progressive fallback: if still over target, drop from the OLDER end of
+	// the tail — never system, head, or the last 2 messages. Drop in whole
+	// units so an assistant tool_call message is never separated from its tool
+	// results (the old `tail[2:]` could slice a pair in half → API rejection).
+	quiet := trimQuietOrphanWarnings
+	trimQuietOrphanWarnings = true
+	for contextSize(trimmed) > target && len(tail) > 2 {
+		tail = dropOldestFromTail(tail, 2)
 		trimmed = concat(system, head, []Message{summaryMsg}, tail)
 	}
+	trimQuietOrphanWarnings = quiet
 
 	fmt.Fprintf(os.Stderr, "✅ Context trimmed to ~%d tokens (target <%d)\n",
-		estimateTokens(trimmed), target)
-	return trimmed
+		contextSize(trimmed), target)
+	// Floor: dropping messages cannot reach the target (e.g. one huge tool
+	// result). Cut the newest oversized message rather than drop it.
+	return truncateToTarget(trimmed, target)
 }
 
 // tryAISummary attempts to summarise msgs via the AI model within the
@@ -298,7 +318,182 @@ func extractText(m Message) string {
 	return ""
 }
 
-// splitSystemHead separates leading system-role messages from the rest.
+// dropOldestUnit removes the oldest non-system unit from msgs. offset is where
+// non-system messages begin (index of the first message after the system head).
+// A unit is either a single user/assistant message, or an assistant tool-call
+// message together with every tool result that belongs to it — so dropping the
+// oldest unit never leaves an orphan tool message at the head of the payload,
+// which the API would reject.
+func dropOldestUnit(msgs []Message, offset int) []Message {
+	if offset >= len(msgs) {
+		return msgs
+	}
+	end := offset + 1
+	if msgs[offset].Role == "assistant" && len(msgs[offset].ToolCalls) > 0 {
+		ids := make(map[string]bool, len(msgs[offset].ToolCalls))
+		for _, tc := range msgs[offset].ToolCalls {
+			ids[tc.ID] = true
+		}
+		for end < len(msgs) && msgs[end].Role == "tool" && ids[msgs[end].ToolCallID] {
+			end++
+		}
+	}
+	out := make([]Message, 0, len(msgs)-(end-offset))
+	out = append(out, msgs[:offset]...)
+	out = append(out, msgs[end:]...)
+	return out
+}
+
+// dropOldestFromTail drops the oldest unit from tail while keeping at least
+// minKeep messages, so the newest exchange always survives.
+func dropOldestFromTail(tail []Message, minKeep int) []Message {
+	if len(tail) <= minKeep {
+		return tail
+	}
+	dropped := dropOldestUnit(tail, 0)
+	if len(dropped) == len(tail) {
+		// Nothing droppable — force progress so the caller's loop cannot spin.
+		dropped = tail[1:]
+	}
+	return dropLeadingToolMsgs(dropped)
+}
+
+const truncMarker = "\n…[truncated to fit context limit]"
+
+// estMessageTokens is contextSize for a single message.
+func estMessageTokens(m Message) int {
+	return contextSize([]Message{m})
+}
+
+// truncateToTarget is the floor for when dropping whole messages cannot get
+// the payload under the target — typically one or a few oversized messages (a
+// huge tool result, a pasted file). Those messages cannot be dropped: the
+// newest one is the live request, and dropping a tool result orphans its
+// call. So their text is cut instead.
+//
+// Order matters. Cut the largest payloads first and the older messages before
+// the protected tail, so the current ask survives; a summary is only touched
+// as a last resort, since re-shredding it destroys the thread of the
+// conversation.
+func truncateToTarget(msgs []Message, target int) []Message {
+	if target <= 0 || contextSize(msgs) <= target {
+		return msgs
+	}
+	out := make([]Message, len(msgs))
+	copy(out, msgs)
+	markerTok := len(truncMarker) / 4
+
+	protected := 3
+	if protected > len(out) {
+		protected = len(out)
+	}
+	bySize := func(idx []int) []int {
+		sort.SliceStable(idx, func(a, b int) bool {
+			return estMessageTokens(out[idx[a]]) > estMessageTokens(out[idx[b]])
+		})
+		return idx
+	}
+	var older, newer, summaries []int
+	for i := range out {
+		if strings.HasPrefix(textOf(out[i]), summaryPrefix) {
+			summaries = append(summaries, i)
+			continue
+		}
+		if i < len(out)-protected {
+			older = append(older, i)
+		} else {
+			newer = append(newer, i)
+		}
+	}
+	order := append(bySize(older), bySize(newer)...)
+	order = append(order, bySize(summaries)...)
+
+	over := contextSize(out) - target
+	for _, i := range order {
+		if over <= 0 {
+			break
+		}
+		m := out[i]
+		// Reasoning belongs to the message it came from: dropping it is the
+		// cheapest loss available.
+		over -= len(m.Thinking) / 4
+		m.Thinking = ""
+
+		// Never empty a message down to the marker — that is noise, not
+		// context. A summary is last in the cut order, so it is only shrunk
+		// when nothing else can reach the target; protecting it absolutely
+		// would make an oversized summary impossible to converge on.
+		minKeep := markerTok + 8
+
+		// Keep tool-call IDs intact (tool results reference them) and shrink
+		// oversized arguments only.
+		for j := range m.ToolCalls {
+			args := m.ToolCalls[j].Function.Arguments
+			argsTok := len(args) / 4
+			// Largest content budget that still lands the payload at or under
+			// the target. Re-measure per message: earlier ones are already cut.
+			budget := argsTok - markerTok - over
+			if budget < minKeep {
+				budget = minKeep
+			}
+			if budget >= argsTok {
+				continue
+			}
+			m.ToolCalls[j].Function.Arguments = cutToFit(args, budget)
+			over -= argsTok - (budget + markerTok)
+		}
+
+		text, isString := m.Content.(string)
+		if !isString {
+			out[i] = m // structured content (images) is not half-written
+			continue
+		}
+		contentTok := len(text) / 4
+		budget := contentTok - markerTok - over
+		if budget < minKeep {
+			budget = minKeep
+		}
+		if budget >= contentTok {
+			out[i] = m
+			continue
+		}
+		m.Content = cutToFit(text, budget)
+		over -= contentTok - (budget + markerTok)
+		out[i] = m
+	}
+	if contextSize(out) > target {
+		fmt.Fprintf(os.Stderr, "⚠️  Context still ~%d tokens over target %d after truncation\n",
+			contextSize(out)-target, target)
+	}
+	return out
+}
+
+const summaryPrefix = "[Conversation summary"
+
+// cutToFit keeps the first `budgetTok` tokens of text. The point of a long
+// payload is usually at one of its two ends, so half the budget goes to the
+// head and half to the tail.
+func cutToFit(text string, budgetTok int) string {
+	keep := budgetTok * 4
+	if keep >= len(text) {
+		return text
+	}
+	mid := keep / 2
+	tailKeep := keep - mid - len(truncMarker)
+	if tailKeep > 0 {
+		return text[:mid] + truncMarker + text[len(text)-tailKeep:]
+	}
+	return text[:mid] + truncMarker
+}
+
+// textOf returns the text payload of a message, "" for structured content.
+func textOf(m Message) string {
+	if s, ok := m.Content.(string); ok {
+		return s
+	}
+	return ""
+}
+
 func splitSystemHead(msgs []Message) (system []Message, rest []Message) {
 	for i, m := range msgs {
 		if m.Role != "system" {
