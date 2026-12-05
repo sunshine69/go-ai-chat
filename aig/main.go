@@ -115,7 +115,43 @@ func main() {
 	// Stripped out of os.Args first so the /command parsing below is unaffected.
 	jwtSecret = takeFlag("jwt-secret")
 
+	// -allowed-tools is the client-side allowlist: comma-separated regex patterns,
+	// and only tools whose names match are offered to the model. Same mechanism as
+	// BLOCKED_TOOLS (/mcpfunc ... block), but inverted, and it wins over any
+	// persisted BLOCKED_TOOLS. Read before loadConfig so the override sticks.
+	allowedTools := takeFlag("allowed-tools")
+	// -h prints help and exits: -h (short), -h all (full: every CLI flag and
+	// every REPL command), -h mcp (list MCP tools from the supplied MCP source).
+	hasHelpFlag := false
+	helpKind := ""
+	for i, arg := range os.Args {
+		if arg == "-h" || arg == "-help" || arg == "--help" {
+			hasHelpFlag = true
+			if i+1 < len(os.Args) && !strings.HasPrefix(os.Args[i+1], "-") {
+				helpKind = strings.ToLower(os.Args[i+1])
+			}
+			break
+		}
+		if strings.HasPrefix(arg, "-h=") {
+			hasHelpFlag = true
+			helpKind = strings.ToLower(strings.TrimPrefix(arg, "-h="))
+			break
+		}
+	}
 	config = loadConfig()
+	if allowedTools != "" {
+		config.AllowedTools = allowedTools
+	}
+	// Before any MCP connection exists: remember whether a secret was supplied
+	// so "-h mcp" can tell the user "auth required but no -jwt-secret provided"
+	// instead of a bare 401.
+	hadJWTFlag = jwtSecret != ""
+	// Config must exist before printHelp: "-h mcp" opens an MCP connection and
+	// the handshake filters tools against config.AllowedTools/BlockedTools.
+	if hasHelpFlag {
+		printHelp(helpKind)
+		os.Exit(0)
+	}
 	if config.Debug && debugFile == nil && config.DebugLevel >= "2" {
 		debugFile, _ = os.OpenFile("aig_stream_debug.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
 	}

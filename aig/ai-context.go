@@ -89,9 +89,66 @@ const (
 	// keepHead: first N non-system messages preserved verbatim — the original
 	// user request, so the task itself is never summarised away.
 	keepHead = 1
-	// keepTail: last N messages preserved verbatim (~5 tool-call pairs).
-	keepTail = 12
+	// keepTail: base size of the preserved tail in messages — the newest
+	// keepTail messages. The tail must contain the user's questions, not just
+	// an AI tool-call strip: when the newest keepTail messages hold no user
+	// message, the boundary moves toward the start (compressing less) until
+	// the tail holds keepTailMinUsers user questions instead.
+	keepTail = 5
+	// keepTailMinUsers: how many user questions the tail must hold once the
+	// base tail turned out to be question-free tool chatter.
+	keepTailMinUsers = 3
 )
+
+// computeTailStart returns the index into rest (the non-system messages) where
+// the preserved tail begins.
+//
+// Rules, in order:
+//  1. Base tail = the newest keepTail messages.
+//  2. If that base tail holds no user message — it is pure tool-call /
+//     assistant output — walk the boundary back toward the start until the
+//     tail holds keepTailMinUsers user questions. The walked-over messages
+//     join the compressed middle instead of being preserved.
+//  3. The tail must begin on a user message when one can be found, so the
+//     preserved tail shows the question that was asked, never an orphan tool
+//     result or a mid-turn tool strip.
+//
+// When the history holds no user question at all (pure tool session), fall
+// back to the fixed-size tail so the middle still compresses.
+func computeTailStart(rest []Message) int {
+	minStart := keepHead
+	if len(rest) <= minStart+keepTail {
+		return minStart
+	}
+	countUsers := func(s int) int {
+		c := 0
+		for i := s; i < len(rest); i++ {
+			if rest[i].Role == "user" {
+				c++
+			}
+		}
+		return c
+	}
+	if countUsers(minStart) == 0 {
+		// No user questions anywhere: keep a fixed-size tail and let the
+		// middle compress normally.
+		return len(rest) - keepTail
+	}
+	start := len(rest) - keepTail
+	if countUsers(start) == 0 {
+		// Newest messages are question-free tool chatter: move the boundary
+		// toward the start until the tail holds keepTailMinUsers questions.
+		for start > minStart && countUsers(start) < keepTailMinUsers {
+			start--
+		}
+	}
+	// Turn alignment: back up to the most recent user message at or before
+	// start so the tail begins with the question, not a tool result.
+	for start > minStart && rest[start].Role != "user" {
+		start--
+	}
+	return start
+}
 
 // trimContext compresses the middle of the conversation when the token budget
 // is exceeded.
@@ -99,7 +156,10 @@ const (
 // Strategy:
 //  1. Always keep all leading system messages untouched.
 //  2. Always keep the first keepHead non-system messages (conversation anchor).
-//  3. Always keep the last keepTail messages (recent context).
+//  3. Preserve the newest keepTail messages, but anchored on user questions:
+//     the tail holds at least one user message, and when the base tail is pure
+//     tool chatter it grows toward the start until keepTailMinUsers user
+//     questions are preserved (computeTailStart).
 //  4. Attempt to summarise the middle via an AI sub-call (with timeout).
 //  5. On timeout or failure, fall back to buildStructuredSummary — a fast,
 //     deterministic structured summary that extracts roles, tool calls, and
@@ -128,17 +188,37 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 		return truncateToTarget(trimmed, target)
 	}
 
+	// Question-anchored tail boundary: computed up front so even the
+	// "not enough messages to compress" fallback protects the preserved tail
+	// from the oldest-drop loop.
+	tailStart := computeTailStart(rest)
+
 	if len(rest) <= keepHead+keepTail {
 		fmt.Fprintln(os.Stderr, "not enough messages to compress — dropping oldest messages to make room")
-		return dropOldest()
+		// Drop oldest non-system messages, but never the question-anchored
+		// tail: dropping a preserved user question is the "lost latest
+		// context" bug.
+		trimStart := tailStart
+		trimmed := concat(system, rest[:trimStart])
+		quiet := trimQuietOrphanWarnings
+		trimQuietOrphanWarnings = true
+		for contextSize(trimmed) > target && trimStart > len(system)+keepHead {
+			trimmed = dropOldestUnit(trimmed, len(system))
+			trimStart--
+		}
+		trimQuietOrphanWarnings = quiet
+		trimmed = concat(trimmed[:trimStart], rest[tailStart:])
+		return truncateToTarget(trimmed, target, len(trimmed)-(tailStart-len(system)))
 	}
 
 	head := rest[:keepHead]
-	middle := rest[keepHead : len(rest)-keepTail]
-	tail := rest[len(rest)-keepTail:]
-	// Never let the preserved tail start with a tool result whose matching
-	// assistant tool_call message lands in the summarised middle — that
-	// would be an orphan tool message and the API rejects the payload.
+	// Question-anchored tail: last keepTail messages, grown toward the start
+	// when needed so the preserved tail actually contains user questions
+	// (never a pure tool-call strip). computeTailStart already prefers a
+	// user-message boundary; dropLeadingToolMsgs is the safety net that keeps
+	// the API happy in degenerate cases.
+	middle := rest[keepHead:tailStart]
+	tail := rest[tailStart:]
 	tail = dropLeadingToolMsgs(tail)
 
 	if len(middle) == 0 {
@@ -166,10 +246,19 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 	// the tail — never system, head, or the last 2 messages. Drop in whole
 	// units so an assistant tool_call message is never separated from its tool
 	// results (the old `tail[2:]` could slice a pair in half → API rejection).
+	// The drop stops at a user-message boundary when one is reachable, so the
+	// preserved tail never loses its user questions — those are exactly what
+	// the live request continues, and losing them is the "lost latest
+	// context" bug. truncateToTarget then truncates oversized messages
+	// (oldest first) instead of dropping them.
 	quiet := trimQuietOrphanWarnings
 	trimQuietOrphanWarnings = true
 	for contextSize(trimmed) > target && len(tail) > 2 {
-		tail = dropOldestFromTail(tail, 2)
+		next := dropOldestFromTail(tail, 2)
+		if len(next) == len(tail) || next[0].Role != "user" {
+			break // shrinking further would cut below a user-question boundary
+		}
+		tail = next
 		trimmed = concat(system, head, []Message{summaryMsg}, tail)
 	}
 	trimQuietOrphanWarnings = quiet
@@ -177,8 +266,11 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 	fmt.Fprintf(os.Stderr, "✅ Context trimmed to ~%d tokens (target <%d)\n",
 		contextSize(trimmed), target)
 	// Floor: dropping messages cannot reach the target (e.g. one huge tool
-	// result). Cut the newest oversized message rather than drop it.
-	return truncateToTarget(trimmed, target)
+	// result). Cut oversized messages rather than drop them — but the
+	// question-anchored tail is protected from the cut as well (see
+	// truncateToTarget's protectedFrom index).
+	protectedFrom := len(trimmed) - len(tail)
+	return truncateToTarget(trimmed, target, protectedFrom)
 }
 
 // tryAISummary attempts to summarise msgs via the AI model within the
@@ -375,7 +467,12 @@ func estMessageTokens(m Message) int {
 // the protected tail, so the current ask survives; a summary is only touched
 // as a last resort, since re-shredding it destroys the thread of the
 // conversation.
-func truncateToTarget(msgs []Message, target int) []Message {
+//
+// protectedFrom is the index where the question-anchored tail begins: those
+// messages are exempt from cutting entirely (they hold the user's questions).
+// Pass len(msgs) to disable the exemption; the legacy 3-message newest window
+// still applies as a floor when protectedFrom leaves nothing older to cut.
+func truncateToTarget(msgs []Message, target int, protectedFrom ...int) []Message {
 	if target <= 0 || contextSize(msgs) <= target {
 		return msgs
 	}
@@ -383,9 +480,14 @@ func truncateToTarget(msgs []Message, target int) []Message {
 	copy(out, msgs)
 	markerTok := len(truncMarker) / 4
 
-	protected := 3
-	if protected > len(out) {
-		protected = len(out)
+	protectFrom := len(out)
+	if len(protectedFrom) > 0 && protectedFrom[0] >= 0 && protectedFrom[0] < len(out) {
+		protectFrom = protectedFrom[0]
+	}
+	// Legacy floor: at least the newest 3 messages stay out of the cut zone
+	// even when the caller passes no explicit boundary.
+	if len(out)-3 > protectFrom {
+		protectFrom = len(out) - 3
 	}
 	bySize := func(idx []int) []int {
 		sort.SliceStable(idx, func(a, b int) bool {
@@ -399,7 +501,7 @@ func truncateToTarget(msgs []Message, target int) []Message {
 			summaries = append(summaries, i)
 			continue
 		}
-		if i < len(out)-protected {
+		if i < protectFrom {
 			older = append(older, i)
 		} else {
 			newer = append(newer, i)

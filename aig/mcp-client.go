@@ -406,7 +406,40 @@ func (c *MCPClient) refreshTools() error {
 		return fmt.Errorf("parse tools: %w", err)
 	}
 	c.tools = parseAndFilterToolsRegex(result.Tools, config.BlockedTools)
+	if config.AllowedTools != "" {
+		c.tools = parseAndFilterToolsAllowed(c.tools, config.AllowedTools)
+	}
 	return nil
+}
+
+// parseAndFilterToolsAllowed keeps only tools whose name matches at least one
+// of the comma-separated regex patterns in allowPatterns.
+func parseAndFilterToolsAllowed(tools []mcpTool, allowPatterns string) []mcpTool {
+	if allowPatterns == "" {
+		return tools
+	}
+	var patterns []*regexp.Regexp
+	for _, p := range strings.Split(allowPatterns, ",") {
+		if p = strings.TrimSpace(p); p == "" {
+			continue
+		}
+		if re, err := regexp.Compile(p); err == nil {
+			patterns = append(patterns, re)
+		}
+	}
+	if len(patterns) == 0 {
+		return tools
+	}
+	filtered := make([]mcpTool, 0, len(tools))
+	for _, tool := range tools {
+		for _, re := range patterns {
+			if re.MatchString(tool.Name) {
+				filtered = append(filtered, tool)
+				break
+			}
+		}
+	}
+	return filtered
 }
 
 // CallTool invokes a named MCP tool with the given arguments (JSON-encoded map).

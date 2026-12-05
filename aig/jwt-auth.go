@@ -33,6 +33,11 @@ import (
 // and the client behaves exactly as before.
 var jwtSecret = ""
 
+// hadJWTFlag records whether a -jwt-secret was actually supplied on the command
+// line (or via env), independent of the value. Used to give a clear error when
+// an MCP server demands auth and no secret was provided.
+var hadJWTFlag = false
+
 // takeFlag pulls a "-name value" or "-name=value" pair out of os.Args and returns
 // its value. It removes the pair so the remaining arguments are still parsed
 // correctly by handleNonInteractive's /command loop - the flag is a process
@@ -51,6 +56,31 @@ func takeFlag(name string) string {
 		}
 		if strings.HasPrefix(arg, "-"+name+"=") {
 			value := strings.TrimPrefix(arg, "-"+name+"=")
+			os.Args = append(args[:i], args[i+1:]...)
+			return value
+		}
+	}
+	return ""
+}
+
+// takeCommand takes a "/name value" (or "/name=value") pair from os.Args, the
+// same way takeFlag does for "-name". It is used by "-h mcp" so the MCP source
+// can be given with the REPL-style "/mcp <spec>" syntax. The pair is removed
+// so other parsing is unaffected.
+func takeCommand(name string) string {
+	args := os.Args
+	for i, arg := range args {
+		if arg == "/"+name {
+			if i+1 >= len(args) {
+				fmt.Fprintf(os.Stderr, "❌ /%s requires a value\n", name)
+				os.Exit(1)
+			}
+			value := args[i+1]
+			os.Args = append(args[:i], args[i+2:]...)
+			return value
+		}
+		if strings.HasPrefix(arg, "/"+name+"=") {
+			value := strings.TrimPrefix(arg, "/"+name+"=")
 			os.Args = append(args[:i], args[i+1:]...)
 			return value
 		}
