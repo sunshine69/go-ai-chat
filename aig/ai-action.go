@@ -384,8 +384,8 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 	if config.MinP > 0 {
 		reqBody["min_p"] = config.MinP
 	}
-	// Thinking level. Strata (0.2.15) reads "reasoning_effort" on
-	// /v1/chat/completions; omitting it leaves the model default ("high").
+	// Thinking level. Top-level "reasoning_effort" on /v1/chat/completions —
+	// llama-server (and OpenAI) read it; omitting it leaves the server default.
 	if config.ReasoningEffort != "" {
 		reqBody["reasoning_effort"] = config.ReasoningEffort
 	}

@@ -362,10 +362,11 @@ func envInt(name string) int {
 }
 
 // reasoningEffortAliases maps what the user types with /effort to a level name
-// the server understands. Strata (0.2.15/0.2.16) documents exactly four levels
-// on /v1/chat/completions — "reasoning_effort": "none" | "low" | "medium" |
-// "high" — so anything else is folded into the nearest one instead of being
-// sent verbatim and answered with a 400. Unrecognised values are rejected.
+// sent as top-level "reasoning_effort" on /v1/chat/completions. llama.cpp
+// accepts none, low, medium, high, xhigh, max; xhigh and max pass through
+// verbatim (endpoints that do not know them answer 400 — /effort default
+// resets). Other near-miss spellings fold into the nearest level. Unrecognised
+// values are rejected.
 var reasoningEffortAliases = map[string]string{
 	"none":    "none",
 	"off":     "none",
@@ -377,9 +378,9 @@ var reasoningEffortAliases = map[string]string{
 	"med":     "medium",
 	"mid":     "medium",
 	"high":    "high",
-	"xhigh":   "high",
-	"extra":   "high",
-	"max":     "high",
+	"xhigh":   "xhigh",
+	"extra":   "xhigh",
+	"max":     "max",
 }
 
 // normalizeReasoningEffort lower-cases and maps a /effort argument to a level

@@ -1,15 +1,15 @@
 package main
 
 import "testing"
-
-// Strata documents only none/low/medium/high on /v1/chat/completions, so
-// aliases must fold into those four and anything else must be rejected rather
-// than sent verbatim and answered with a 400.
+// llama-server accepts none/low/medium/high/xhigh/max as top-level
+// reasoning_effort, so xhigh and max pass through verbatim; near-miss
+// spellings fold into the nearest level and unknowns are rejected.
 func TestNormalizeReasoningEffort(t *testing.T) {
 	for in, want := range map[string]string{
-		"high": "high", "HIGH": "high", " xhigh ": "high", "max": "high",
+		"high": "high", "HIGH": "high", " xhigh ": "xhigh", "max": "max",
 		"med": "medium", "mid": "medium", "off": "none", "false": "none",
 		"none": "none", "minimal": "low", "min": "low", "low": "low",
+		"extra": "xhigh",
 		"": "", "default": "", "reset": "", "clear": "",
 	} {
 		got, ok := normalizeReasoningEffort(in)
