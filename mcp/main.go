@@ -342,6 +342,13 @@ func buildServer(cfg config) *server.MCPServer {
 		server.WithHooks(dbgHooks),
 	)
 
+	// Character-set sanitizer: value-level pass on every tools/call (unicode
+	// blanks, soft hyphen, zero-width chars in the decoded arguments). The
+	// wire-level pass (raw LF/CR/TAB inside string literals) is spliced into
+	// each transport below, because by hook time a raw LF may already have
+	// failed the envelope decode. See charset.go.
+	addCharsetHooks(dbgHooks)
+
 	if strings.Contains(cfg.toolSet, "all") || strings.Contains(cfg.toolSet, "postgres") {
 		pg := NewPostgresManager()
 		registerPostgresTools(s, pg)
@@ -440,6 +447,11 @@ func buildServer(cfg config) *server.MCPServer {
 		registerExecTool(s, &baseTool)
 	}
 
+	// Result pass: sanitize tool OUTPUT text with the same character rules
+	// (charset.go). Wrapped around every handler registered so far, so it
+	// must run LAST in buildServer.
+	registerCharsetResultSanitizer(s)
+
 	return s
 }
 
@@ -459,6 +471,8 @@ func main() {
 	switch cfg.transport {
 	case "stdio":
 		log.Println("Starting MCP server (stdio transport)")
+		// (ServeStdioSanitized below also splices in the charset wire pass —
+		// raw LF/CR/TAB inside JSON string literals, see charset.go.)
 		// InitDbg() registers TERM/INT/HUP for logging when AIG_DEBUG=1, which
 		// removes Go's default "exit immediately" disposition for those signals.
 		// Nothing else would act on them on this path, so a debug build under
@@ -472,7 +486,7 @@ func main() {
 				sig.String(), shutdownGrace)
 			os.Exit(0)
 		}()
-		if err := server.ServeStdio(s); err != nil {
+		if err := ServeStdioSanitized(s); err != nil {
 			log.Fatalf("Server error: %v", err)
 		}
 
@@ -568,6 +582,11 @@ func main() {
 		// we actually wrote, so a request that never gets an http-out line is
 		// provably stuck below this point.
 		listenHandler = DbgHTTP(listenHandler)
+		// Charset wire pass: repair raw LF/CR/TAB inside JSON string literals
+		// before the streamable transport decodes the envelope (charset.go).
+		// Sits outside DbgHTTP so the http-in/out lines show the repaired
+		// request, matching what the server actually processed.
+		listenHandler = SanitizeTransport(listenHandler)
 
 		log.Printf("Starting MCP server (Streamable HTTP + CORS) on http://%s/mcp/{workdir}", addr)
 		log.Printf("  Workdir base: %s", cfg.workDir)
