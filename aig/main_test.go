@@ -9,6 +9,9 @@ import (
 )
 
 func TestStreamableHTTP(t *testing.T) {
+	if os.Getenv("STREAMABLE_HTTP_TEST") == "" {
+		t.Skip("set STREAMABLE_HTTP_TEST=1 to run against a live MCP server on localhost:8080")
+	}
 	url := "http://localhost:8080/mcp"
 
 	fmt.Fprintf(os.Stderr, "Connecting to %s\n", url)

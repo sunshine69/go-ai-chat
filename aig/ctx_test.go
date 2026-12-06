@@ -448,19 +448,38 @@ func TestCtxEditCommandRequiresTextAndEditor(t *testing.T) {
 		ctxMsg("user", "hello", false),
 		{Role: "user", Content: []ContentPart{{Type: "text", Text: "img"}}},
 	}
-	// Structured content cannot be edited.
-	handleCommand("/ctx edit 0", &h, true)
 	if s, _ := h[0].Content.(string); s != "hello" {
+		t.Fatalf("unexpected initial content %q", s)
+	}
+	// Pin the environment before any editor runs so nothing falls through to vim.
+	origEditor := os.Getenv("EDITOR")
+	origVisual := os.Getenv("VISUAL")
+	script := filepath.Join(t.TempDir(), "ed.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf 'hello world' > \"$1\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.Setenv("EDITOR", script)
+	os.Unsetenv("VISUAL")
+	// Structured content (idx 1) cannot be edited.
+	handleCommand("/ctx edit 1", &h, true)
+	if _, ok := h[1].Content.([]ContentPart); !ok {
 		t.Fatalf("structured edit should not change anything")
 	}
+	// A script editor that overwrites the file: the edit must land back in history.
+	handleCommand("/ctx edit 0", &h, true)
+	if s, _ := h[0].Content.(string); s != "hello world" {
+		t.Fatalf("edited text not saved back, got %q", s)
+	}
 	// /bin/true leaves the temp file untouched → "no change", no panic.
-	origEditor := os.Getenv("EDITOR")
 	os.Setenv("EDITOR", "true")
 	handleCommand("/ctx edit 0", &h, true)
 	if origEditor == "" {
 		os.Unsetenv("EDITOR")
 	} else {
 		os.Setenv("EDITOR", origEditor)
+	}
+	if origVisual != "" {
+		os.Setenv("VISUAL", origVisual)
 	}
 	// Non-integer index → usage message, no panic.
 	handleCommand("/ctx edit x", &h, true)

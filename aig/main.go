@@ -1578,7 +1578,15 @@ func openInEditor(initialText string) (string, error) {
 		editor = os.Getenv("VISUAL")
 	}
 	if editor == "" {
-		editor = "vim"
+		for _, candidate := range []string{"nano", "vi"} {
+			if _, err := exec.LookPath(candidate); err == nil {
+				editor = candidate
+				break
+			}
+		}
+	}
+	if editor == "" {
+		editor = "vi"
 	}
 
 	tmpFile, err := os.CreateTemp("", "aig-edit-*.txt")
