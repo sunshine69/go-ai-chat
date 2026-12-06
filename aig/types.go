@@ -51,6 +51,11 @@ type Message struct {
 	ToolCallID string      `json:"tool_call_id,omitempty"`
 	ToolCalls  []ToolCall  `json:"tool_calls,omitempty"`
 	Name       string      `json:"name,omitempty"`
+	// Pinned marks a message that survives auto context compression
+	// (/ctx pin). Persisted in the history file so pins survive restarts;
+	// omitempty keeps it out of old-style histories and out of the wire
+	// payload to the LLM endpoint is handled by stripping before send.
+	Pinned bool `json:"pinned,omitempty"`
 }
 
 // ContentPart is used for multimodal messages (OpenAI/Anthropic standard)

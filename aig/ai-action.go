@@ -152,6 +152,13 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 			})
 		}
 		if err != nil {
+			// Classify BEFORE stringifying: the endpoint-parse class is tagged
+			// (wrapped) by streamOnce so the switch below can react to it
+			// without pattern-matching the server's error text.
+			errClass := ""
+			if errors.Is(err, errEndpointParse) {
+				errClass = "ENDPOINT PARSE ERROR"
+			}
 			errMsg := err.Error()
 			needTrimCtx := (errors.Is(err, errContextExceeded) || errors.Is(err, errOutputTruncated))
 			fmt.Fprintf(os.Stderr, "\n> ⚠️  [DEBUG] Stream error: %s - Need trim context: %t\n", errMsg, needTrimCtx)
@@ -171,7 +178,7 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 					remindAiFunc("Your context size is nearly full causing instability. Carefull when reading large files or thinking for too long. Need more action. Continue.")
 					continue
 				}
-				switch errMsg {
+				switch errClass {
 				case "MALFORMED TOOL CALL":
 					remindAiFunc("MALFORMED TOOL CALL. Carefull. Continue")
 					continue
@@ -191,6 +198,29 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 						remindAiFunc("continue. You got into thinking LOOP. Get it out and TRY something else!")
 					}
 					continue
+				case "ENDPOINT PARSE ERROR":
+					// The endpoint rejected OUR OWN history: a tool call we
+					// stored earlier (echoed back by the model's chat template)
+					// contains raw control bytes inside a JSON string literal
+					// that llama-server's strict parser refuses. Reactive fix
+					// (zero overhead on clean turns): sanitize the working
+					// history now — it's cheap and happens only after the
+					// server proved it was needed — nudge, and continue.
+					fmt.Fprintln(os.Stderr, "\n> 🔁 [System Nudge]: Endpoint rejected tool-call arguments in our history — sanitizing and resending...")
+					st := newCharStats()
+					workingMsgs = sanitizeMessagesForEndpoint(workingMsgs, st)
+					if st.total() > 0 {
+						charsetLog("llama-endpoint", "history", st)
+						remindAiFunc("continue. If completed replied with string 'Task completed'")
+						continue
+					}
+					// Nothing in what WE hold was repairable — the poison is
+					// outside our copy of the history (or in a form we can't
+					// see). A blind nudge would just get rejected again; fail
+					// loudly instead of spinning.
+					fmt.Fprintf(os.Stderr, "\n> ❌ Endpoint rejected history but nothing in it was repairable — giving up on this turn.\n")
+					finalizeTurn()
+					return accumulatedContent.String() + content, accumulatedThinking.String() + thinking, workingMsgs, err
 				default:
 					fmt.Fprintf(os.Stderr, "\n> 🔁 [WARN] Does it match any of the case. errMsg: '%s'\n", errMsg)
 					finalizeTurn()
@@ -429,6 +459,14 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 			strings.Contains(errMsg, "exceeds the available context size") ||
 			strings.Contains(errMsg, "request exceeds the context window")) {
 			return content, thinking, toolCalls, fmt.Errorf("%w: %s", errContextExceeded, err.Error())
+		}
+		// Tag the "server cannot parse tool-call arguments (JSON) in what we
+		// sent it" class so askAI can sanitize our own history and nudge —
+		// instead of treating it as a terminal error. Matched on the body,
+		// which carries the full llama-server message including the
+		// json.exception.parse_error detail.
+		if err != nil && isEndpointParseError(err) {
+			return content, thinking, toolCalls, fmt.Errorf("%w: %s", errEndpointParse, err.Error())
 		}
 		return content, thinking, toolCalls, err
 	}

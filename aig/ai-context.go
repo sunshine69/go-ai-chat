@@ -174,15 +174,38 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 		target = contextSize(msgs) * 3 / 5
 	}
 
+	// Pinned messages (/ctx pin) are lifted out BEFORE any compression path
+	// touches the history: they are never dropped, never summarized and never
+	// truncated. restOrigin maps each surviving (unpinned) message back to its
+	// index in the original `rest` so restorePinnedUnits can put the pins back
+	// in their original relative positions at the end.
+	restWork, pins, pinIdx := extractPinnedUnits(rest)
+	restOrigin := make([]int, len(restWork))
+	{
+		ri := 0
+		for i := range rest {
+			if !rest[i].Pinned {
+				restOrigin[ri] = i
+				ri++
+			}
+		}
+	}
+	rest = restWork
+
 	dropOldest := func() []Message {
 		// Nothing left to compress — drop the OLDEST non-system messages
 		// to make room. Never the newest one: that is the user's current
-		// request and dropping it loses the task itself.
+		// request and dropping it loses the task itself. (Pins were lifted
+		// out above, so every remaining message is droppable.)
 		trimmed := concat(system, rest)
 		quiet := trimQuietOrphanWarnings
 		trimQuietOrphanWarnings = true
 		for contextSize(trimmed) > target && len(trimmed) > len(system)+1 {
-			trimmed = dropOldestUnit(trimmed, len(system))
+			next := dropOldestUnit(trimmed, len(system))
+			if len(next) == len(trimmed) {
+				break // no progress — stop rather than spin
+			}
+			trimmed = next
 		}
 		trimQuietOrphanWarnings = quiet
 		return truncateToTarget(trimmed, target)
@@ -197,18 +220,21 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 		fmt.Fprintln(os.Stderr, "not enough messages to compress — dropping oldest messages to make room")
 		// Drop oldest non-system messages, but never the question-anchored
 		// tail: dropping a preserved user question is the "lost latest
-		// context" bug.
+		// context" bug. Pinned messages survive the drop (skipped, and the
+		// loop stops when the remainder is all pinned).
 		trimStart := tailStart
 		trimmed := concat(system, rest[:trimStart])
 		quiet := trimQuietOrphanWarnings
 		trimQuietOrphanWarnings = true
 		for contextSize(trimmed) > target && trimStart > len(system)+keepHead {
-			trimmed = dropOldestUnit(trimmed, len(system))
-			trimStart--
+			next := dropOldestUnit(trimmed, len(system))
+			if len(next) == len(trimmed) {
+				break // no progress — stop rather than spin
+			}
+			trimmed = next
 		}
 		trimQuietOrphanWarnings = quiet
-		trimmed = concat(trimmed[:trimStart], rest[tailStart:])
-		return truncateToTarget(trimmed, target, len(trimmed)-(tailStart-len(system)))
+		return truncateToTarget(trimmed, target)
 	}
 
 	head := rest[:keepHead]
@@ -270,7 +296,7 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 	// question-anchored tail is protected from the cut as well (see
 	// truncateToTarget's protectedFrom index).
 	protectedFrom := len(trimmed) - len(tail)
-	return truncateToTarget(trimmed, target, protectedFrom)
+	return restorePinnedUnits(truncateToTarget(trimmed, target, protectedFrom), pins, pinIdx, restOrigin)
 }
 
 // tryAISummary attempts to summarise msgs via the AI model within the
@@ -410,15 +436,122 @@ func extractText(m Message) string {
 	return ""
 }
 
+// extractPinnedUnits splits msgs into the unpinned messages and the pinned
+// UNITS (a pinned assistant tool-call message together with its tool results,
+// via pinnedUnitEnd). pinIdx records, per pin unit, the origin index in msgs
+// where it started. Both halves are returned fresh; msgs is not mutated.
+func extractPinnedUnits(msgs []Message) (unpinned []Message, pins [][]Message, pinIdx []int) {
+	unpinned = make([]Message, 0, len(msgs))
+	for i := 0; i < len(msgs); {
+		if msgs[i].Pinned {
+			end := pinnedUnitEnd(msgs, i)
+			pins = append(pins, append([]Message(nil), msgs[i:end]...))
+			pinIdx = append(pinIdx, i)
+			i = end
+			continue
+		}
+		unpinned = append(unpinned, msgs[i])
+		i++
+	}
+	return unpinned, pins, pinIdx
+}
+
+// restorePinnedUnits puts the extracted pin units back into `unpinned` (which
+// may be a "hollowed" history — e.g. the middle replaced by a summary).
+// origin maps each surviving unpinned message to its index in the ORIGINAL
+// pre-extraction slice (-1 when the message has no origin, e.g. a freshly
+// created summary), so pins land in their original relative positions:
+//
+//   - a pin whose origin neighbours survive goes right before the first
+//     surviving message with origin > pin origin (original order preserved);
+//   - orphaned pins (all their neighbours gone) are restored oldest-first
+//     after everything that has an origin;
+//   - pins with no origin info at all (nil pinIdx — legacy callers) leave the
+//     slice untouched.
+func restorePinnedUnits(unpinned []Message, pins [][]Message, pinIdx []int, origin []int) []Message {
+	if len(pins) == 0 || len(pinIdx) == 0 || origin == nil {
+		return unpinned
+	}
+	out := make([]Message, 0, len(unpinned))
+	// nextIdx[k] = index in unpinned of the first surviving message whose
+	// origin is > pinIdx[k]; len(unpinned) when none.
+	nextIdx := make([]int, len(pins))
+	for k, pOrigin := range pinIdx {
+		next := len(unpinned)
+		for j, o := range origin {
+			if o > pOrigin {
+				next = j
+				break
+			}
+		}
+		nextIdx[k] = next
+	}
+	used := make([]bool, len(pins))
+	appended := 0
+	flushOrphans := func() {
+		for k := range pins {
+			if !used[k] {
+				out = append(out, pins[k]...)
+				used[k] = true
+				appended++
+			}
+		}
+	}
+	for j, m := range unpinned {
+		for appended < len(pins) && nextIdx[appended] == j {
+			out = append(out, pins[appended]...)
+			used[appended] = true
+			appended++
+		}
+		out = append(out, m)
+	}
+	flushOrphans()
+	return out
+}
+
+// pinnedUnitEnd returns the index just past the unit starting at i: an
+// assistant tool-call message together with every tool result that belongs to
+// it (same unit definition as dropOldestUnit), so a pinned tool call and its
+// results are skipped/kept together.
+func pinnedUnitEnd(msgs []Message, i int) int {
+	end := i + 1
+	if msgs[i].Role == "assistant" && len(msgs[i].ToolCalls) > 0 {
+		ids := make(map[string]bool, len(msgs[i].ToolCalls))
+		for _, tc := range msgs[i].ToolCalls {
+			ids[tc.ID] = true
+		}
+		for end < len(msgs) && msgs[end].Role == "tool" && ids[msgs[end].ToolCallID] {
+			end++
+		}
+	}
+	return end
+}
+
+// skipPinnedAtHead advances offset past any pinned messages at the head of
+// the droppable region, so the oldest-drop loops never evict a /ctx pin.
+// Returns len(msgs) when every remaining message is pinned (caller must then
+// stop dropping).
+func skipPinnedAtHead(msgs []Message, offset int) int {
+	for offset < len(msgs) && msgs[offset].Pinned {
+		offset = pinnedUnitEnd(msgs, offset)
+	}
+	return offset
+}
+
 // dropOldestUnit removes the oldest non-system unit from msgs. offset is where
 // non-system messages begin (index of the first message after the system head).
 // A unit is either a single user/assistant message, or an assistant tool-call
 // message together with every tool result that belongs to it — so dropping the
 // oldest unit never leaves an orphan tool message at the head of the payload,
 // which the API would reject.
+//
+// Pinned units (/ctx pin) are never dropped: offset advances past them, and
+// when every remaining message is pinned msgs is returned unchanged (callers
+// detect that by comparing lengths and must stop, or they spin).
 func dropOldestUnit(msgs []Message, offset int) []Message {
+	offset = skipPinnedAtHead(msgs, offset)
 	if offset >= len(msgs) {
-		return msgs
+		return msgs // everything left is pinned: nothing droppable
 	}
 	end := offset + 1
 	if msgs[offset].Role == "assistant" && len(msgs[offset].ToolCalls) > 0 {
