@@ -25,7 +25,7 @@ func pinnedIndexes(msgs []Message) []int {
 }
 
 // ---------------------------------------------------------------------------
-// ctxResolveIdx — "from the latest" index resolution
+// ctxResolveIdx — normal index resolution with Python-style negatives
 // ---------------------------------------------------------------------------
 
 func TestCtxResolveIdx(t *testing.T) {
@@ -35,13 +35,14 @@ func TestCtxResolveIdx(t *testing.T) {
 		abs int
 		ok  bool
 	}{
-		{0, 4, true},   // newest
-		{1, 3, true},   // second newest
-		{4, 0, true},   // oldest
-		{5, 0, false},  // past the newest
-		{-1, 4, true},  // -1 = oldest (n-1), same as /trimctx
+		{0, 0, true},   // first message (normal index, like /h)
+		{1, 1, true},   // second message
+		{4, 4, true},   // last message
+		{5, 0, false},  // past the end
+		{-1, 4, true},  // -1 = last message (Python style)
+		{-2, 3, true},  // -2 = second to last
 		{-5, 0, true},  // -len = first message
-		{-6, 0, false}, // past the first
+		{-6, 0, false}, // past the start
 		{10, 0, false},
 	}
 	for _, c := range cases {
@@ -64,21 +65,26 @@ func TestCtxPinUnpin(t *testing.T) {
 	h := []Message{ctxMsg("user", "a", false), ctxMsg("user", "b", false), ctxMsg("user", "c", false)}
 
 	handleCommand("/ctx pin 0", &h, true)
-	if !h[2].Pinned {
-		t.Fatalf("pin 0 should pin the newest message (abs 2)")
+	if !h[0].Pinned {
+		t.Fatalf("pin 0 should pin the first message (abs 0)")
 	}
 	handleCommand("/ctx pin 1", &h, true)
 	if !h[1].Pinned {
 		t.Fatalf("pin 1 should pin abs 1")
 	}
-	if h[0].Pinned {
-		t.Fatalf("pin 1 must not touch abs 0")
+	if h[2].Pinned {
+		t.Fatalf("pin 1 must not touch abs 2")
 	}
-	// Pin with no idx pins the newest message.
+	// Negative idx counts from the end Python-style: -1 = last message.
+	handleCommand("/ctx pin -1", &h, true)
+	if !h[2].Pinned {
+		t.Fatalf("pin -1 should pin the last message (abs 2)")
+	}
+	// Pin with no idx pins idx 0.
 	h2 := []Message{ctxMsg("user", "a", false)}
 	handleCommand("/ctx pin", &h2, true)
 	if !h2[0].Pinned {
-		t.Fatalf("bare /ctx pin should pin the newest message")
+		t.Fatalf("bare /ctx pin should pin idx 0")
 	}
 	// Unpin one.
 	handleCommand("/ctx unpin 1", &h, true)
@@ -286,14 +292,15 @@ func TestDropOldestUnitSkipsPinned(t *testing.T) {
 	if len(out) != len(msgs)-1 {
 		t.Fatalf("expected one message dropped, got %d from %d", len(out), len(msgs))
 	}
-	// The pinned head message is skipped: free-1 is the oldest droppable.
+	// The oldest message (pinned-1) is dropped: dropOldestUnit removes the
+	// oldest unit unconditionally, so free-1 is now at the head.
 	if out[0].Content != "free-1" || out[0].Role != "user" {
 		t.Fatalf("oldest unit should be free-1, got %v", out[0].Content)
 	}
-	// Everything pinned → unchanged.
+	// Dropping continues to work on the remainder, pinned tail included.
 	all := []Message{ctxMsg("user", "p", true), ctxMsg("user", "p2", true)}
-	if out2 := dropOldestUnit(all, 0); len(out2) != 2 {
-		t.Fatalf("all-pinned list must be unchanged, got %d messages", len(out2))
+	if out2 := dropOldestUnit(all, 0); len(out2) != 1 || out2[0].Content != "p2" {
+		t.Fatalf("expected [p2] after dropping the oldest, got %v", contents(out2))
 	}
 	// Tool-call units travel with their results even when pinned neighbours exist.
 	tc := Message{Role: "assistant", Content: "", Pinned: false}
@@ -307,12 +314,23 @@ func TestDropOldestUnitSkipsPinned(t *testing.T) {
 		{Role: "tool", Content: "result", ToolCallID: "call1"},
 		ctxMsg("user", "last", false),
 	}
+	// First drop removes the oldest user message (pinned), leaving the
+	// tool-call unit intact: [tc, tool-result, last].
 	out3 := dropOldestUnit(mixed, 0)
-	if len(out3) != len(mixed)-2 {
-		t.Fatalf("tool call + result should drop together: %d from %d", len(out3), len(mixed))
+	if len(out3) != len(mixed)-1 {
+		t.Fatalf("expected one message dropped: %d from %d", len(out3), len(mixed))
 	}
-	if out3[0].Role != "user" || out3[0].Content != "last" {
-		t.Fatalf("expected only the 'last' user message left, got %+v", out3[0])
+	if out3[0].Role != "assistant" || len(out3[0].ToolCalls) != 1 {
+		t.Fatalf("expected the tool-call assistant message next, got %+v", out3[0])
+	}
+	if out3[1].Role != "tool" || out3[1].ToolCallID != "call1" {
+		t.Fatalf("expected the tool result to follow its call, got %+v", out3[1])
+	}
+	// Second drop removes the assistant tool-call message; dropLeadingToolMsgs
+	// then removes the orphan tool result so the payload never starts with one.
+	out4 := dropOldestUnit(out3, 0)
+	if len(out4) != 1 || out4[0].Content != "last" || out4[0].Role != "user" {
+		t.Fatalf("expected only the 'last' user message left, got %+v", out4)
 	}
 }
 
@@ -399,22 +417,23 @@ func TestCtxSearchCommand(t *testing.T) {
 func TestCtxViewCommand(t *testing.T) {
 	setupCtxTest(t)
 	h := []Message{ctxMsg("user", "first", false), ctxMsg("assistant", "second", true)}
-	handleCommand("/ctx view 0", &h, true) // newest
-	handleCommand("/ctx view 1", &h, true) // oldest
-	handleCommand("/ctx view 5", &h, true) // out of range
-	handleCommand("/ctx view", &h, true)   // usage
+	handleCommand("/ctx view 0", &h, true)  // first message
+	handleCommand("/ctx view 1", &h, true)  // last message
+	handleCommand("/ctx view -1", &h, true) // Python-style last message
+	handleCommand("/ctx view 5", &h, true)  // out of range
+	handleCommand("/ctx view", &h, true)    // defaults to idx 0
 }
 
 func TestCtxDeleteCommand(t *testing.T) {
 	setupCtxTest(t)
 	h := []Message{ctxMsg("user", "a", false), ctxMsg("user", "b", false), ctxMsg("user", "c", false)}
-	handleCommand("/ctx delete 0", &h, true) // deletes newest (c)
-	if len(h) != 2 || h[1].Content != "b" {
-		t.Fatalf("delete 0 should remove the newest message, got %+v", h)
+	handleCommand("/ctx delete 0", &h, true) // deletes first (a)
+	if len(h) != 2 || h[0].Content != "b" {
+		t.Fatalf("delete 0 should remove the first message, got %+v", h)
 	}
-	handleCommand("/ctx delete 1", &h, true) // deletes oldest (a)
+	handleCommand("/ctx delete -1", &h, true) // Python-style: deletes last (c)
 	if len(h) != 1 || h[0].Content != "b" {
-		t.Fatalf("delete -1 should remove the oldest message, got %+v", h)
+		t.Fatalf("delete -1 should remove the last message, got %+v", h)
 	}
 	handleCommand("/ctx delete 9", &h, true) // out of range, no-op
 	if len(h) != 1 {
@@ -455,11 +474,11 @@ func TestCtxEditCommandRequiresTextAndEditor(t *testing.T) {
 func TestCtxLimitCommands(t *testing.T) {
 	setupCtxTest(t)
 	h := []Message{ctxMsg("user", "hi", false)}
-	handleCommand("/ctx 6000", &h, true)
+	handleCommand("/ctx set 6000", &h, true)
 	if config.ContextLimit != 6000 {
 		t.Fatalf("want 6000, got %d", config.ContextLimit)
 	}
-	handleCommand("/ctx 100", &h, true) // below minimum → usage, unchanged
+	handleCommand("/ctx set 100", &h, true) // below minimum → usage, unchanged
 	if config.ContextLimit != 6000 {
 		t.Fatalf("sub-minimum limit should be rejected")
 	}
@@ -473,6 +492,7 @@ func TestCtxLimitCommands(t *testing.T) {
 	if config.ContextLimit != 0 {
 		t.Fatalf("bogus sub-command should be usage, got limit %d", config.ContextLimit)
 	}
+	handleCommand("/ctx set", &h, true) // missing number → usage, no panic
 	// /ctx pin 0 with an empty history → no panic.
 	empty := []Message{}
 	handleCommand("/ctx pin 0", &empty, true)

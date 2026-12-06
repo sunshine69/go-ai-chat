@@ -13,24 +13,25 @@ import (
 // /ctx — conversation management for the current session
 //
 //	/ctx [cmd] where cmd is one of:
-//	  pin [idx]      pin a message (idx counts from the NEWEST message:
-//	                 0 = last, 1 = second to last, …) so it survives the
-//	                 auto context compression. No idx pins the newest.
+//	  pin [idx]      pin a message so it survives the auto context
+//	                 compression. No idx pins the message at idx 0.
 //	  unpin [idx]    unpin one message; no idx unpins everything
 //	  search <re>    search the current conversation with a Go regex and
 //	                 list the matching messages
-//	  view [idx]     print one message in full (no idx shows the newest)
+//	  view [idx]     print one message in full (no idx shows idx 0)
 //	  delete <idx>   remove a message from the conversation
 //	  edit [idx]     open $EDITOR on a message and save the result back
-//	  <number>       set the context token limit (the classic /ctx <N>)
+//	  set <N>        set the context token limit (replaces bare /ctx <N>)
 //	  off            disable the context limit
 //	  sum            print the per-message context summary table
 //	  (nothing)      show the limit and current usage
 //
-// Every idx is "from the latest": 0 = newest message, 1 = the one before
-// it, and negatives count from the start (-1 = first message), matching
-// /trimctx. All sub-commands operate on the CURRENT conversation in the
-// session (the in-memory history bound to currentContextPath).
+// Indices are the normal conversation-list indices — exactly the ones
+// printed by /h and /ctx sum (0 = first message, matching /history).
+// A negative idx counts from the end Python-style: -1 = last message,
+// -2 = the one before it, and so on. All sub-commands operate on the
+// CURRENT conversation in the session (the in-memory history bound to
+// currentContextPath).
 // ---------------------------------------------------------------------------
 
 func handleCtxCommand(text string, history *[]Message, nonInteractive bool) {
@@ -65,19 +66,10 @@ func handleCtxCommand(text string, history *[]Message, nonInteractive bool) {
 		ctxDeleteCommand(subArgs, history, nonInteractive)
 	case "edit":
 		ctxEditCommand(subArgs, history, nonInteractive)
+	case "set":
+		ctxSetLimit(subArgs, nonInteractive)
 	default:
-		// Classic behaviour: /ctx <tokens> sets the limit.
-		n, err := strconv.Atoi(sub)
-		if err != nil || n < 500 {
-			ctxPrintUsage()
-			return
-		}
-		config.ContextLimit = n
-		if !nonInteractive {
-			saveConfig()
-		}
-		fmt.Fprintf(os.Stderr, "✅ Context limit set to %d tokens. Current usage: ~%d tokens.\n",
-			n, estimateTokens(*history))
+		ctxPrintUsage()
 	}
 }
 
@@ -85,7 +77,7 @@ func handleCtxCommand(text string, history *[]Message, nonInteractive bool) {
 // list of pinned messages, if any.
 func ctxShowStatus(history []Message) {
 	if config.ContextLimit == 0 {
-		fmt.Fprintln(os.Stderr, "ℹ️  Context trimming disabled. Use /ctx <tokens> to enable (e.g. /ctx 6000).")
+		fmt.Fprintln(os.Stderr, "ℹ️  Context trimming disabled. Use /ctx set <tokens> to enable (e.g. /ctx set 6000).")
 	} else {
 		fmt.Fprintf(os.Stderr, "ℹ️  Context limit: %d tokens (~%d chars). Current usage: ~%d tokens.\n",
 			config.ContextLimit, config.ContextLimit*4, estimateTokens(history))
@@ -95,12 +87,12 @@ func ctxShowStatus(history []Message) {
 	}
 }
 
-// ctxPinnedList renders the pinned messages as "from-latest N (abs M, role)".
+// ctxPinnedList renders the pinned messages as "idx N (role)".
 func ctxPinnedList(history []Message) string {
 	var out []string
 	for i, m := range history {
 		if m.Pinned {
-			out = append(out, fmt.Sprintf("from-latest %d (abs %d, %s)", len(history)-1-i, i, m.Role))
+			out = append(out, fmt.Sprintf("%d (%s)", i, m.Role))
 		}
 	}
 	return strings.Join(out, ", ")
@@ -109,7 +101,7 @@ func ctxPinnedList(history []Message) string {
 func ctxPrintUsage() {
 	fmt.Fprintln(os.Stderr, "Usage: /ctx [cmd]")
 	fmt.Fprintln(os.Stderr, "  /ctx                     show the context limit and current usage")
-	fmt.Fprintln(os.Stderr, "  /ctx <N>|off             set the context token limit (min 500) or disable it")
+	fmt.Fprintln(os.Stderr, "  /ctx set <N>|off         set the context token limit (min 500) or disable it")
 	fmt.Fprintln(os.Stderr, "  /ctx sum                 print the per-message context summary table")
 	fmt.Fprintln(os.Stderr, "  /ctx pin [idx]           pin a message so it survives auto compression")
 	fmt.Fprintln(os.Stderr, "  /ctx unpin [idx]         unpin one message; no idx unpins everything")
@@ -117,22 +109,20 @@ func ctxPrintUsage() {
 	fmt.Fprintln(os.Stderr, "  /ctx view [idx]          print one message in full")
 	fmt.Fprintln(os.Stderr, "  /ctx delete <idx>        delete a message")
 	fmt.Fprintln(os.Stderr, "  /ctx edit [idx]          edit a message in $EDITOR and save it")
-	fmt.Fprintln(os.Stderr, "  idx counts from the newest message: 0 = last, 1 = second to last, … (-1 = first)")
+	fmt.Fprintln(os.Stderr, "  idx is the normal conversation index (same as /h: 0 = first);")
+	fmt.Fprintln(os.Stderr, "  negative counts from the end Python-style (-1 = last message)")
 }
 
-// ctxResolveIdx maps a "from the latest" index to an absolute index in msgs.
-// 0 = last message, 1 = second to last; negatives count from the start
-// (-1 = oldest, -len = first message, matching /trimctx). ok is false when
-// out of range.
+// ctxResolveIdx maps a conversation index to an absolute index in msgs.
+// Positive idx is the normal list index (0 = first message, matching /h);
+// a negative idx counts from the end Python-style: -1 = last message,
+// -2 = the one before it, …, -len = first message. ok is false when out
+// of range.
 func ctxResolveIdx(msgs []Message, idx int) (int, bool) {
 	n := len(msgs)
-	var abs int
-	if idx >= 0 {
-		abs = n - 1 - idx
-	} else {
-		// -1 = oldest (n-1), -n = first (0); same as /trimctx. Written
-		// via subtraction to keep the intent unambiguous.
-		abs = (n - 1) - (-idx - 1)
+	abs := idx
+	if abs < 0 {
+		abs += n // Python-style: -1 → n-1, -n → 0
 	}
 	if abs < 0 || abs >= n {
 		return 0, false
@@ -169,11 +159,42 @@ func ctxPreview(m Message) string {
 	return text
 }
 
+// ctxSetLimit handles "/ctx set <N>": the context token limit (replaces the
+// classic bare "/ctx <N>").
+func ctxSetLimit(args string, nonInteractive bool) {
+	if args == "" {
+		fmt.Fprintln(os.Stderr, "Usage: /ctx set <tokens> (min 500), e.g. /ctx set 6000")
+		return
+	}
+	n, err := strconv.Atoi(args)
+	if err != nil || n < 500 {
+		fmt.Fprintln(os.Stderr, "❌ Usage: /ctx set <tokens> (min 500)")
+		return
+	}
+	config.ContextLimit = n
+	if !nonInteractive {
+		saveConfig()
+	}
+	fmt.Fprintf(os.Stderr, "✅ Context limit set to %d tokens. Current usage: ~%d tokens.\n",
+		n, estimateTokensFromHistory())
+}
+
+// estimateTokensFromHistory is a tiny helper so ctxSetLimit can report the
+// live usage without threading the history through.
+func estimateTokensFromHistory() int {
+	return estimateTokens(currentHistorySnapshot())
+}
+
+// currentHistorySnapshot returns the package-level history slice.
+func currentHistorySnapshot() []Message {
+	return history
+}
+
 // ctxPinCommand handles "/ctx pin [idx]" and "/ctx unpin [idx]".
 func ctxPinCommand(sub, args string, history *[]Message, nonInteractive bool) {
 	if args == "" {
 		if sub == "pin" {
-			args = "0" // no idx: pin the newest message
+			args = "0" // no idx: pin the message at index 0
 		} else {
 			// unpin without idx: unpin everything.
 			n := 0
@@ -192,12 +213,13 @@ func ctxPinCommand(sub, args string, history *[]Message, nonInteractive bool) {
 	}
 	idx, err := strconv.Atoi(args)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "❌ Index must be an integer (0 = newest message).")
+		fmt.Fprintln(os.Stderr, "❌ Index must be an integer (0 = first message, -1 = last).")
 		return
 	}
 	abs, ok := ctxResolveIdx(*history, idx)
 	if !ok {
-		fmt.Fprintf(os.Stderr, "❌ Index %d out of range (conversation has %d messages).\n", idx, len(*history))
+		fmt.Fprintf(os.Stderr, "❌ Index %d out of range (conversation has %d messages, valid: 0-%d or -1--%d).\n",
+			idx, len(*history), len(*history)-1, len(*history))
 		return
 	}
 	(*history)[abs].Pinned = sub == "pin"
@@ -208,8 +230,8 @@ func ctxPinCommand(sub, args string, history *[]Message, nonInteractive bool) {
 	if sub != "pin" {
 		verb = "unpinned"
 	}
-	fmt.Fprintf(os.Stderr, "✅ %s message from-latest %d (abs %d, %s): %s\n",
-		verb, idx, abs, (*history)[abs].Role, ctxPreview((*history)[abs]))
+	fmt.Fprintf(os.Stderr, "✅ %s message at idx %d (%s): %s\n",
+		verb, abs, (*history)[abs].Role, ctxPreview((*history)[abs]))
 }
 
 // ctxSearchCommand handles "/ctx search <go-regex>": match the regex against
@@ -225,8 +247,8 @@ func ctxSearchCommand(pattern string, history []Message) {
 		return
 	}
 	type hit struct {
-		abs, idx int
-		m        Message
+		idx int
+		m   Message
 	}
 	var hits []hit
 	for i, m := range history {
@@ -239,7 +261,7 @@ func ctxSearchCommand(pattern string, history []Message) {
 			haystack += " " + strings.Join(parts, " ")
 		}
 		if re.MatchString(haystack) {
-			hits = append(hits, hit{abs: i, idx: len(history) - 1 - i, m: m})
+			hits = append(hits, hit{idx: i, m: m})
 		}
 	}
 	if len(hits) == 0 {
@@ -252,8 +274,7 @@ func ctxSearchCommand(pattern string, history []Message) {
 		if h.m.Pinned {
 			pin = "📌"
 		}
-		fmt.Fprintf(os.Stderr, "  %s from-latest %-3d abs %-3d %-9s %s\n",
-			pin, h.idx, h.abs, h.m.Role, ctxPreview(h.m))
+		fmt.Fprintf(os.Stderr, "  %s idx %-3d %-9s %s\n", pin, h.idx, h.m.Role, ctxPreview(h.m))
 	}
 }
 
@@ -263,18 +284,19 @@ func ctxViewCommand(args string, history []Message) {
 	if args != "" {
 		n, err := strconv.Atoi(args)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "❌ Index must be an integer (0 = newest message).")
+			fmt.Fprintln(os.Stderr, "❌ Index must be an integer (0 = first message, -1 = last).")
 			return
 		}
 		idx = n
 	}
 	abs, ok := ctxResolveIdx(history, idx)
 	if !ok {
-		fmt.Fprintf(os.Stderr, "❌ Index %d out of range (conversation has %d messages).\n", idx, len(history))
+		fmt.Fprintf(os.Stderr, "❌ Index %d out of range (conversation has %d messages, valid: 0-%d or -1--%d).\n",
+			idx, len(history), len(history)-1, len(history))
 		return
 	}
 	m := history[abs]
-	fmt.Fprintf(os.Stderr, "👁️  Message from-latest %d (abs %d):\n", idx, abs)
+	fmt.Fprintf(os.Stderr, "👁️  Message at idx %d:\n", abs)
 	if m.Pinned {
 		fmt.Fprintln(os.Stderr, "   📌 pinned — survives auto compression")
 	}
@@ -305,17 +327,18 @@ func ctxViewCommand(args string, history []Message) {
 // ctxDeleteCommand handles "/ctx delete <idx>".
 func ctxDeleteCommand(args string, history *[]Message, nonInteractive bool) {
 	if args == "" {
-		fmt.Fprintln(os.Stderr, "Usage: /ctx delete <idx> (0 = newest message)")
+		fmt.Fprintln(os.Stderr, "Usage: /ctx delete <idx> (0 = first message, -1 = last)")
 		return
 	}
 	idx, err := strconv.Atoi(args)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "❌ Index must be an integer (0 = newest message).")
+		fmt.Fprintln(os.Stderr, "❌ Index must be an integer (0 = first message, -1 = last).")
 		return
 	}
 	abs, ok := ctxResolveIdx(*history, idx)
 	if !ok {
-		fmt.Fprintf(os.Stderr, "❌ Index %d out of range (conversation has %d messages).\n", idx, len(*history))
+		fmt.Fprintf(os.Stderr, "❌ Index %d out of range (conversation has %d messages, valid: 0-%d or -1--%d).\n",
+			idx, len(*history), len(*history)-1, len(*history))
 		return
 	}
 	m := (*history)[abs]
@@ -323,25 +346,26 @@ func ctxDeleteCommand(args string, history *[]Message, nonInteractive bool) {
 	if !nonInteractive {
 		ctxPersist(*history)
 	}
-	fmt.Fprintf(os.Stderr, "🗑️  Deleted message from-latest %d (abs %d, %s): %s\n",
-		idx, abs, m.Role, ctxPreview(m))
+	fmt.Fprintf(os.Stderr, "🗑️  Deleted message at idx %d (%s): %s\n",
+		abs, m.Role, ctxPreview(m))
 }
 
 // ctxEditCommand handles "/ctx edit [idx]": open $EDITOR on the message
 // (same mechanism as /edit) and save the result back into the conversation.
 func ctxEditCommand(args string, history *[]Message, nonInteractive bool) {
 	if args == "" {
-		fmt.Fprintln(os.Stderr, "Usage: /ctx edit <idx> (0 = newest message)")
+		fmt.Fprintln(os.Stderr, "Usage: /ctx edit <idx> (0 = first message, -1 = last)")
 		return
 	}
 	idx, err := strconv.Atoi(args)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "❌ Index must be an integer (0 = newest message).")
+		fmt.Fprintln(os.Stderr, "❌ Index must be an integer (0 = first message, -1 = last).")
 		return
 	}
 	abs, ok := ctxResolveIdx(*history, idx)
 	if !ok {
-		fmt.Fprintf(os.Stderr, "❌ Index %d out of range (conversation has %d messages).\n", idx, len(*history))
+		fmt.Fprintf(os.Stderr, "❌ Index %d out of range (conversation has %d messages, valid: 0-%d or -1--%d).\n",
+			idx, len(*history), len(*history)-1, len(*history))
 		return
 	}
 	var initial string
@@ -369,6 +393,6 @@ func ctxEditCommand(args string, history *[]Message, nonInteractive bool) {
 	if !nonInteractive {
 		ctxPersist(*history)
 	}
-	fmt.Fprintf(os.Stderr, "✅ Edited and saved message from-latest %d (abs %d, %s).\n",
-		idx, abs, (*history)[abs].Role)
+	fmt.Fprintf(os.Stderr, "✅ Edited and saved message at idx %d (%s).\n",
+		abs, (*history)[abs].Role)
 }

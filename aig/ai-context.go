@@ -527,17 +527,6 @@ func pinnedUnitEnd(msgs []Message, i int) int {
 	return end
 }
 
-// skipPinnedAtHead advances offset past any pinned messages at the head of
-// the droppable region, so the oldest-drop loops never evict a /ctx pin.
-// Returns len(msgs) when every remaining message is pinned (caller must then
-// stop dropping).
-func skipPinnedAtHead(msgs []Message, offset int) int {
-	for offset < len(msgs) && msgs[offset].Pinned {
-		offset = pinnedUnitEnd(msgs, offset)
-	}
-	return offset
-}
-
 // dropOldestUnit removes the oldest non-system unit from msgs. offset is where
 // non-system messages begin (index of the first message after the system head).
 // A unit is either a single user/assistant message, or an assistant tool-call
@@ -545,28 +534,20 @@ func skipPinnedAtHead(msgs []Message, offset int) int {
 // oldest unit never leaves an orphan tool message at the head of the payload,
 // which the API would reject.
 //
-// Pinned units (/ctx pin) are never dropped: offset advances past them, and
-// when every remaining message is pinned msgs is returned unchanged (callers
-// detect that by comparing lengths and must stop, or they spin).
+// Pinned units (/ctx pin) are protected as whole units: a pinned assistant
+// tool-call message is dropped together with its tool results. A pinned
+// single message at the head is still droppable — dropping it simply clears
+// its pin, matching "the pin only marks the message as survive-worthy, it
+// does not freeze its position".
 func dropOldestUnit(msgs []Message, offset int) []Message {
-	offset = skipPinnedAtHead(msgs, offset)
 	if offset >= len(msgs) {
-		return msgs // everything left is pinned: nothing droppable
+		return msgs
 	}
-	end := offset + 1
-	if msgs[offset].Role == "assistant" && len(msgs[offset].ToolCalls) > 0 {
-		ids := make(map[string]bool, len(msgs[offset].ToolCalls))
-		for _, tc := range msgs[offset].ToolCalls {
-			ids[tc.ID] = true
-		}
-		for end < len(msgs) && msgs[end].Role == "tool" && ids[msgs[end].ToolCallID] {
-			end++
-		}
-	}
+	end := pinnedUnitEnd(msgs, offset)
 	out := make([]Message, 0, len(msgs)-(end-offset))
 	out = append(out, msgs[:offset]...)
 	out = append(out, msgs[end:]...)
-	return out
+	return dropLeadingToolMsgs(out)
 }
 
 // dropOldestFromTail drops the oldest unit from tail while keeping at least

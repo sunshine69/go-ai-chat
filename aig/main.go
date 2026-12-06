@@ -682,13 +682,15 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 			return
 		}
 
-		absStart := start
-		if start < 0 {
-			absStart = hLen + start
+		// Normal conversation indices (same as /h and /ctx): 0 = first
+		// message; a negative index counts from the end Python-style
+		// (-1 = last message, -n = first), same as ctxResolveIdx.
+		absStart, absEnd := start, end
+		if absStart < 0 {
+			absStart += hLen
 		}
-		absEnd := end
-		if end < 0 {
-			absEnd = hLen + end
+		if absEnd < 0 {
+			absEnd += hLen
 		}
 
 		minIdx, maxIdx := absStart, absEnd
@@ -710,38 +712,8 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 		fmt.Fprintf(os.Stderr, "✂️  Removed %d messages (indices %d to %d).\n", removedCount, minIdx, maxIdx)
 
 	case "/ctx":
-		switch {
-		case arg == "":
-			if config.ContextLimit == 0 {
-				fmt.Fprintln(os.Stderr, "ℹ️  Context trimming disabled. Use /ctx <tokens> to enable (e.g. /ctx 6000).")
-			} else {
-				fmt.Fprintf(os.Stderr, "ℹ️  Context limit: %d tokens (~%d chars). Current usage: ~%d tokens.\n",
-					config.ContextLimit, config.ContextLimit*4, estimateTokens(*history))
-			}
-			return
-		case arg == "off":
-			config.ContextLimit = 0
-			if !nonInteractive {
-				saveConfig()
-			}
-			fmt.Fprintln(os.Stderr, "✅ Context trimming disabled.")
-			return
-		case arg == "sum":
-			printContextSummary(*history)
-			return
-		default:
-			n, err := strconv.Atoi(arg)
-			if err != nil || n < 500 {
-				fmt.Fprintln(os.Stderr, "❌ Usage: /ctx <tokens> (min 500) or /ctx off")
-				return
-			}
-			config.ContextLimit = n
-			if !nonInteractive {
-				saveConfig()
-			}
-			fmt.Fprintf(os.Stderr, "✅ Context limit set to %d tokens. Current usage: ~%d tokens.\n",
-				n, estimateTokens(*history))
-		}
+		// Full command text so sub-args may contain spaces (e.g. search regex).
+		handleCtxCommand(text, history, nonInteractive)
 
 	case "/showthink":
 		switch arg {
@@ -1077,7 +1049,14 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 		fmt.Fprintln(os.Stderr, "  /mcp tools                    - List available MCP tools")
 		fmt.Fprintln(os.Stderr, "  /mcp refresh                  - Refresh MCP tool list")
 		fmt.Fprintln(os.Stderr, "  /mcpfunc <func> <perm>        - Set permission for tools func, auto|denied|ask")
-		fmt.Fprintln(os.Stderr, "  /ctx <N>|off                  - Set context token limit (auto-trim when exceeded)")
+		fmt.Fprintln(os.Stderr, "  /ctx set <N>|off              - Set context token limit (auto-trim when exceeded) or disable it")
+		fmt.Fprintln(os.Stderr, "  /ctx pin|unpin [idx]          - Pin/unpin messages so pins survive auto compression")
+		fmt.Fprintln(os.Stderr, "  /ctx search <go-regex>        - Search the current conversation and list matching messages")
+		fmt.Fprintln(os.Stderr, "  /ctx view [idx]               - View one message in full")
+		fmt.Fprintln(os.Stderr, "  /ctx delete <idx>             - Delete a message from the conversation")
+		fmt.Fprintln(os.Stderr, "  /ctx edit [idx]               - Edit a message in $EDITOR and save it")
+		fmt.Fprintln(os.Stderr, "  /ctx sum                      - Per-message context summary table")
+		fmt.Fprintln(os.Stderr, "  /ctx idx note                 - idx is the normal conversation index (0 = first, like /h); negative counts from the end (-1 = last)")
 		fmt.Fprintln(os.Stderr, "  /temp <float>                 - Set temperature for the model (0.0-1.0). 0 will use default from server. Saved to .aigdotenv")
 		fmt.Fprintln(os.Stderr, "  /top-p <float>                - Set top-p for the model (0.0-1.0). 0 will use default from server. Saved to .aigdotenv")
 		fmt.Fprintln(os.Stderr, "  /top-k <int>                  - Set top-k	for the model (0.0-1.0). 0 will use default from server. Saved to .aigdotenv")
