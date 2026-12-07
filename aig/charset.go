@@ -60,6 +60,18 @@ import (
 // JSON" error class. askAI reacts by sanitizing the history and nudging.
 var errEndpointParse = errors.New("ENDPOINT PARSE ERROR")
 
+// errUnsupportedToolCall tags the "server rejected the STRUCTURE of a stored
+// tool call" error class — llama-server reports it as:
+//
+//	"Failed to parse messages: Unsupported tool call type: {...}"
+//
+// Same family as errEndpointParse (server cannot digest our history) but a
+// different poison: a tool call whose "type" / "id" / "function.arguments"
+// fields are missing or empty strings instead of the shape OpenAI/llama.cpp
+// expects. The reactive fix is repairToolCallsForEndpoint (normalize the
+// shape), NOT the charset value pass.
+var errUnsupportedToolCall = errors.New("UNSUPPORTED TOOL CALL SHAPE")
+
 // isEndpointParseError recognizes the llama-server family of "I could not
 // parse the tool call arguments (JSON) in what you sent me" errors. Matched
 // against the lowercased error string:
@@ -74,6 +86,24 @@ func isEndpointParseError(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "failed to parse tool call arguments")
+}
+
+// isUnsupportedToolCallError recognizes llama-server's "the history contains
+// a tool call I cannot digest" rejection:
+//
+//	"Failed to parse messages: Unsupported tool call type: {...}"
+//
+// Observed when a stored assistant tool call has "id":"" and "type":"" —
+// llama.cpp's parser switches on the type tag and refuses an empty one.
+// Deliberately narrow: only this structure-rejection class matches, never a
+// generic 500.
+func isUnsupportedToolCallError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unsupported tool call") ||
+		strings.Contains(msg, "failed to parse messages")
 }
 
 // ---------------------------------------------------------------------------
@@ -351,6 +381,87 @@ func sanitizeToolCallArguments(args string, st *charStats) string {
 		return args // nothing inside a string literal; don't touch structure
 	}
 	return string(fixed)
+}
+
+// ---------------------------------------------------------------------------
+// Structural pass: tool-call shape (id / type / arguments)
+// ---------------------------------------------------------------------------
+
+// repairToolCallShape fixes ONE tool call whose shape llama-server refuses to
+// parse:
+//
+//   - Type == ""        → "function" (the parser switches on the type tag;
+//     an empty tag is the literal "Unsupported tool call type" trigger)
+//   - ID == ""          → synthetic unique id ("aigcall-<n>") so the
+//     assistant tool_calls and their tool results stay pairable
+//   - Arguments == ""   → "{}" (an empty arguments string is not valid JSON;
+//     llama-server parses arguments even for stored turns)
+//
+// Returns true if the call was changed.
+func repairToolCallShape(tc *ToolCall, syntheticID func() string) bool {
+	changed := false
+	if tc.Type == "" {
+		tc.Type = "function"
+		changed = true
+	}
+	if strings.TrimSpace(tc.ID) == "" {
+		tc.ID = syntheticID()
+		changed = true
+	}
+	if strings.TrimSpace(tc.Function.Arguments) == "" {
+		tc.Function.Arguments = "{}"
+		changed = true
+	}
+	return changed
+}
+
+// repairToolCallsForEndpoint returns a copy of msgs in which every stored
+// tool call has the canonical OpenAI shape (type="function", non-empty id,
+// non-empty JSON arguments) — the form llama-server's strict message parser
+// accepts. Tool-result messages get their tool_call_id backfilled from the
+// preceding assistant turn so no pair is left dangling.
+//
+// Reactive counterpart of errUnsupportedToolCall: run only after the server
+// proved the stored history was structurally rejected.
+func repairToolCallsForEndpoint(msgs []Message) []Message {
+	n := 0
+	syntheticID := func() string {
+		n++
+		return fmt.Sprintf("aigcall-%04d", n)
+	}
+	out := make([]Message, 0, len(msgs))
+	// lastToolCallIDs[i] remembers the ids in order of the most recent
+	// assistant tool-call turn, for pairing orphaned tool results.
+	var lastToolCallIDs []string
+	for _, m := range msgs {
+		fixed := m
+		if len(m.ToolCalls) > 0 {
+			fixed.ToolCalls = make([]ToolCall, len(m.ToolCalls))
+			copy(fixed.ToolCalls, m.ToolCalls)
+			lastToolCallIDs = nil
+			for i := range fixed.ToolCalls {
+				repairToolCallShape(&fixed.ToolCalls[i], syntheticID)
+				if fixed.ToolCalls[i].ID != "" {
+					lastToolCallIDs = append(lastToolCallIDs, fixed.ToolCalls[i].ID)
+				}
+			}
+		}
+		if m.Role == "tool" && strings.TrimSpace(m.ToolCallID) == "" {
+			// Backfill positionally: this tool result is the k-th result
+			// after the last assistant tool-call turn.
+			k := 0
+			for _, pm := range out {
+				if pm.Role == "tool" && pm.ToolCallID != "" {
+					k++
+				}
+			}
+			if k < len(lastToolCallIDs) {
+				fixed.ToolCallID = lastToolCallIDs[k]
+			}
+		}
+		out = append(out, fixed)
+	}
+	return out
 }
 
 // ---------------------------------------------------------------------------

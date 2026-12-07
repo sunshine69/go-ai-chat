@@ -35,6 +35,89 @@ func TestIsEndpointParseError(t *testing.T) {
 	}
 }
 
+// The exact error body observed from llama-server when a stored assistant
+// tool call has empty id/type strings: the message parser switches on the
+// tool call type tag and refuses the empty one.
+const unsupportedToolCallErrBody = `{"error":{"code":500,"message":"Failed to parse messages: Unsupported tool call type: {\"index\":0,\"id\":\"\",\"type\":\"\",\"function\":{\"name\":\"run_terminal_command\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}","type":"server_error"}}`
+
+func TestIsUnsupportedToolCallError(t *testing.T) {
+	_, _, _, err := HandleAPIErrorFromLlamaServer(500, unsupportedToolCallErrBody)
+	if err == nil {
+		t.Fatal("expected error from HandleAPIErrorFromLlamaServer")
+	}
+	if !isUnsupportedToolCallError(err) {
+		t.Fatalf("real server error not classified as unsupported-tool-call: %v", err)
+	}
+	// The two classes are mutually exclusive on their respective messages.
+	if isEndpointParseError(err) {
+		t.Fatalf("unsupported-tool-call error must not match endpoint-parse: %v", err)
+	}
+	for _, other := range []error{
+		errContextExceeded,
+		fmt.Errorf("connection refused"),
+	} {
+		if isUnsupportedToolCallError(other) {
+			t.Fatalf("false positive for %v", other)
+		}
+	}
+	if isUnsupportedToolCallError(nil) {
+		t.Fatal("nil must not match")
+	}
+}
+
+func TestRepairToolCallsForEndpoint_NormalizesShape(t *testing.T) {
+	// Reproduces the observed poison: the model streamed tool-call deltas
+	// without id/type, so the stored assistant message is
+	// {"index":0,"id":"","type":"","function":{...}} — exactly what the
+	// server refused to parse back.
+	msgs := []Message{
+		{Role: "user", Content: "review the capture error handling"},
+		{Role: "assistant", ToolCalls: []ToolCall{{
+			Index: 0, ID: "", Type: "",
+			Function: struct {
+				Name      string `json:"name"`
+				Arguments string `json:"arguments"`
+			}{Name: "run_terminal_command", Arguments: `{"command":"ls"}`},
+		}}},
+		{Role: "tool", ToolCallID: "", Name: "run_terminal_command", Content: "file list"},
+	}
+
+	fixed := repairToolCallsForEndpoint(msgs)
+
+	tc := fixed[1].ToolCalls[0]
+	if tc.Type != "function" {
+		t.Errorf("type = %q, want %q", tc.Type, "function")
+	}
+	if tc.ID == "" {
+		t.Error("id must be backfilled, still empty")
+	}
+	if fixed[2].ToolCallID != tc.ID {
+		t.Errorf("tool result id %q not paired with call id %q", fixed[2].ToolCallID, tc.ID)
+	}
+	// The repaired shape must serialize with non-empty id/type — the exact
+	// properties the server's parser rejected.
+	b, _ := json.Marshal(fixed[1].ToolCalls)
+	if strings.Contains(string(b), `"id":""`) || strings.Contains(string(b), `"type":""`) {
+		t.Errorf("repaired tool call still has empty id/type on the wire: %s", b)
+	}
+	// Input slice must not be mutated in place.
+	if msgs[1].ToolCalls[0].Type != "" || msgs[1].ToolCalls[0].ID != "" {
+		t.Fatal("input messages were mutated")
+	}
+	// Clean tool calls pass through untouched.
+	clean := []Message{{Role: "assistant", ToolCalls: []ToolCall{{
+		Index: 0, ID: "call_1", Type: "function",
+		Function: struct {
+			Name      string `json:"name"`
+			Arguments string `json:"arguments"`
+		}{Name: "read_file", Arguments: `{"path":"a.go"}`},
+	}}}}
+	fc := repairToolCallsForEndpoint(clean)
+	if fc[0].ToolCalls[0].ID != "call_1" || fc[0].ToolCalls[0].Type != "function" {
+		t.Fatalf("clean tool call was modified: %+v", fc[0].ToolCalls[0])
+	}
+}
+
 func TestSanitizeToolCallArguments_RepairsRawLF(t *testing.T) {
 	// Reproduces the observed poison: raw LF inside the "path" string value,
 	// exactly the "last read: '\"pa<U+000A>'" position from the server error.

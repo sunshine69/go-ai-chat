@@ -91,6 +91,12 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 	var accumulatedThinking strings.Builder
 	foundAndExecToolCall := false
 	repeatedPatternCount = 0
+	// Retry budget for the error-recovery paths below. Each recoverable
+	// error class may nudge the model and retry a bounded number of times
+	// per turn; past the budget we accept the failure and return the error
+	// instead of spinning forever.
+	retryBudget := 6
+	trimRetries := 0
 	// Looping tools calls within 1 turn: if the model returns a tool_call, we execute it and feed the result back to the model until it returns a final answer (no tool calls).
 	// We also detect and handle various failure modes (stall, cutoff, thinking loops) and nudge the model to continue or change its approach by crafting a user message that tells it to continue or change its thinking.
 	for {
@@ -141,10 +147,20 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 		var remindAiFunc = func(msg string) {
 			collectContentAndThink()
 			finalizeTurn()
-			workingMsgs = append(workingMsgs, Message{
-				Role:    "assistant",
-				Content: thinking,
-			})
+			// Preserve whatever partial output the failed turn produced. An
+			// empty assistant message is legal but useless — skip it so the
+			// nudge lands right after the last real message.
+			if content != "" {
+				workingMsgs = append(workingMsgs, Message{
+					Role:    "assistant",
+					Content: content,
+				})
+			} else if thinking != "" {
+				workingMsgs = append(workingMsgs, Message{
+					Role:    "assistant",
+					Content: thinking,
+				})
+			}
 			// Add a firm nudge telling it to execute step 1 immediately
 			workingMsgs = append(workingMsgs, Message{
 				Role:    "user",
@@ -158,16 +174,25 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 			errClass := ""
 			if errors.Is(err, errEndpointParse) {
 				errClass = "ENDPOINT PARSE ERROR"
+			} else if errors.Is(err, errUnsupportedToolCall) {
+				errClass = "UNSUPPORTED TOOL CALL"
 			}
 			errMsg := err.Error()
 			needTrimCtx := (errors.Is(err, errContextExceeded) || errors.Is(err, errOutputTruncated))
 			fmt.Fprintf(os.Stderr, "\n> ⚠️  [DEBUG] Stream error: %s - Need trim context: %t\n", errMsg, needTrimCtx)
 			// needTrimCtx = needTrimCtx || (strings.Contains(errMsg, "exceed_context_size") || strings.Contains(errMsg, "exceeds the available context size"))
 			if ctx.Err() == nil || needTrimCtx {
-				// Context overflow: the request was too big for the backend.
-				// Trim and retry — up to 2 times, and only while we haven't accumulated a final answer yet.
 				fmt.Fprintf(os.Stderr, "\n> ⚠️  [DEBUG] Get inside. ctx.Err: %v\n", ctx.Err())
 				if needTrimCtx {
+					// Context overflow: the request was too big for the backend.
+					// Trim and retry — bounded by retryBudget, and only while we
+					// haven't accumulated a final answer yet.
+					if trimRetries >= retryBudget {
+						fmt.Fprintf(os.Stderr, "\n> ❌ Context trim retry budget exhausted (%d) — giving up on this turn.\n", retryBudget)
+						finalizeTurn()
+						return accumulatedContent.String() + content, accumulatedThinking.String() + thinking, workingMsgs, err
+					}
+					trimRetries++
 					fmt.Fprintln(os.Stderr, "\n> 🔁 [System Nudge]: Stream stalled mid-generation due to context nearly full — reconnecting and resuming...")
 					// Remember the overflow so the check at the top of the loop
 					// compresses again on the next iteration (this is what
@@ -178,6 +203,15 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 					remindAiFunc("Your context size is nearly full causing instability. Carefull when reading large files or thinking for too long. Need more action. Continue.")
 					continue
 				}
+				// All other recoverable error classes share the retry budget so
+				// a model that keeps producing the same failure cannot spin here
+				// forever.
+				if retryBudget <= 0 {
+					fmt.Fprintf(os.Stderr, "\n> ❌ Retry budget exhausted — giving up on this turn.\n")
+					finalizeTurn()
+					return accumulatedContent.String() + content, accumulatedThinking.String() + thinking, workingMsgs, err
+				}
+				retryBudget--
 				switch errClass {
 				case "MALFORMED TOOL CALL":
 					remindAiFunc("MALFORMED TOOL CALL. Carefull. Continue")
@@ -221,6 +255,16 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 					fmt.Fprintf(os.Stderr, "\n> ❌ Endpoint rejected history but nothing in it was repairable — giving up on this turn.\n")
 					finalizeTurn()
 					return accumulatedContent.String() + content, accumulatedThinking.String() + thinking, workingMsgs, err
+				case "UNSUPPORTED TOOL CALL":
+					// llama-server rejected the SHAPE of a stored tool call
+					// ("Unsupported tool call type: {...}" with id/type
+					// empty strings — the model's own deltas arrived without
+					// them). The charset pass cannot fix a missing type tag,
+					// so normalize the structure instead, then resend.
+					fmt.Fprintln(os.Stderr, "\n> 🔁 [System Nudge]: Endpoint rejected tool-call structure in our history — repairing and resending...")
+					workingMsgs = repairToolCallsForEndpoint(workingMsgs)
+					remindAiFunc("continue. If completed replied with string 'Task completed'")
+					continue
 				default:
 					fmt.Fprintf(os.Stderr, "\n> 🔁 [WARN] Does it match any of the case. errMsg: '%s'\n", errMsg)
 					finalizeTurn()
@@ -244,9 +288,9 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 		}
 		// Thinking loop
 		if !config.AutoNudgeDisabled && randomSentenceCount > config.MaxRepeatPattern {
+			fmt.Fprintf(os.Stderr, "\n> ⚡ [System Nudge]: Repeated one sentence %s. Forcing execution in 5 secs...\n", randomSentence)
 			randomSentence = ""
 			randomSentenceCount = 0
-			fmt.Fprintf(os.Stderr, "\n> ⚡ [System Nudge]: Repeated one sentence %s. Forcing execution in 5 secs...\n", randomSentence)
 			time.Sleep(5 * time.Second)
 			remindAiFunc("You repeat loop. GET OUT OF LOOP, TRYING SOMETHING ELSE.")
 			continue
@@ -467,6 +511,12 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 		// json.exception.parse_error detail.
 		if err != nil && isEndpointParseError(err) {
 			return content, thinking, toolCalls, fmt.Errorf("%w: %s", errEndpointParse, err.Error())
+		}
+		// "Failed to parse messages: Unsupported tool call type: {...}" — a
+		// stored tool call in our history has an empty type/id. askAI repairs
+		// the shape and resends instead of dying in the generic default arm.
+		if err != nil && isUnsupportedToolCallError(err) {
+			return content, thinking, toolCalls, fmt.Errorf("%w: %s", errUnsupportedToolCall, err.Error())
 		}
 		return content, thinking, toolCalls, err
 	}
