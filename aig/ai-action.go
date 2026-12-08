@@ -22,7 +22,41 @@ import (
 var (
 	errContextExceeded = errors.New("CONTEXT SIZE EXCEEDED") // backend rejected the prompt as too big
 	errOutputTruncated = errors.New("OUTPUT TRUNCATED")      // backend ran out of context mid-generation
+
+	// Recovery classes streamOnce can report. askAI's switch below keys off
+	// these, so every producer MUST wrap one — an untagged fmt.Errorf of the
+	// same text falls through to `default` and aborts the turn. That was the
+	// bug: errClass was only ever "" or "ENDPOINT PARSE ERROR", so the five
+	// nudge paths below (malformed call, cutoff, mental, stalled, stuck loop)
+	// were unreachable dead code and every one of those errors killed the turn.
+	errMalformedToolCall = errors.New("MALFORMED TOOL CALL")
+	errStreamCutoff      = errors.New("STREAM CUTOFF DETECTED")
+	errMentalLoop        = errors.New("AI HAS BECOME MENTAL")
+	errStreamStalled     = errors.New("AI STREAM STALLED")
+	errStuckLoop         = errors.New("AI HAS STUCK LOOP")
 )
+
+// classifyStreamError maps a streamOnce error onto one of the recovery classes
+// above, so askAI never has to pattern-match free-form error text.
+func classifyStreamError(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, errMalformedToolCall):
+		return "MALFORMED TOOL CALL"
+	case errors.Is(err, errStreamCutoff):
+		return "STREAM CUTOFF DETECTED"
+	case errors.Is(err, errMentalLoop):
+		return "AI HAS BECOME MENTAL"
+	case errors.Is(err, errStreamStalled):
+		return "AI STREAM STALLED"
+	case errors.Is(err, errStuckLoop):
+		return "AI HAS STUCK LOOP"
+	case errors.Is(err, errEndpointParse):
+		return "ENDPOINT PARSE ERROR"
+	}
+	return ""
+}
 
 // lastRequestWasTruncated feeds the proactive reactive-trim check at the top
 // of the askAI loop for the ContextLimit == 0 case.
@@ -91,6 +125,23 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 	var accumulatedThinking strings.Builder
 	foundAndExecToolCall := false
 	repeatedPatternCount = 0
+	// Nudge budget: every recovery class below retries the request after
+	// appending a user nudge. Without a cap a persistently bad endpoint (or a
+	// history we cannot repair) loops forever, growing the history with nudge
+	// text each pass — which is itself a form of self-poisoning.
+	nudges := 0
+	maxNudges := config.MaxRepeatPattern * 2
+	if maxNudges < 6 {
+		maxNudges = 6
+	}
+	budgetSpent := func(class string) bool {
+		nudges++
+		if nudges <= maxNudges {
+			return false
+		}
+		fmt.Fprintf(os.Stderr, "\n> ❌ Recovery budget exhausted (%d nudges, last: %s) — giving up on this turn.\n", nudges, class)
+		return true
+	}
 	// Looping tools calls within 1 turn: if the model returns a tool_call, we execute it and feed the result back to the model until it returns a final answer (no tool calls).
 	// We also detect and handle various failure modes (stall, cutoff, thinking loops) and nudge the model to continue or change its approach by crafting a user message that tells it to continue or change its thinking.
 	for {
@@ -155,10 +206,7 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 			// Classify BEFORE stringifying: the endpoint-parse class is tagged
 			// (wrapped) by streamOnce so the switch below can react to it
 			// without pattern-matching the server's error text.
-			errClass := ""
-			if errors.Is(err, errEndpointParse) {
-				errClass = "ENDPOINT PARSE ERROR"
-			}
+			errClass := classifyStreamError(err)
 			errMsg := err.Error()
 			needTrimCtx := (errors.Is(err, errContextExceeded) || errors.Is(err, errOutputTruncated))
 			fmt.Fprintf(os.Stderr, "\n> ⚠️  [DEBUG] Stream error: %s - Need trim context: %t\n", errMsg, needTrimCtx)
@@ -174,15 +222,27 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 					// lastRequestWasTruncated was declared for — it was never
 					// assigned, so that branch never ran).
 					lastRequestWasTruncated = true
+					if budgetSpent("CONTEXT OVERFLOW") {
+						finalizeTurn()
+						return accumulatedContent.String() + content, accumulatedThinking.String() + thinking, workingMsgs, err
+					}
 					_trimContext()
 					remindAiFunc("Your context size is nearly full causing instability. Carefull when reading large files or thinking for too long. Need more action. Continue.")
 					continue
 				}
 				switch errClass {
 				case "MALFORMED TOOL CALL":
+					if budgetSpent(errClass) {
+						finalizeTurn()
+						return accumulatedContent.String() + content, accumulatedThinking.String() + thinking, workingMsgs, err
+					}
 					remindAiFunc("MALFORMED TOOL CALL. Carefull. Continue")
 					continue
 				case "STREAM CUTOFF DETECTED", "AI HAS BECOME MENTAL":
+					if budgetSpent(errClass) {
+						finalizeTurn()
+						return accumulatedContent.String() + content, accumulatedThinking.String() + thinking, workingMsgs, err
+					}
 					remindAiFunc("continue. If completed replied with string 'Task completed'")
 					continue
 				case "AI STREAM STALLED":
@@ -190,9 +250,20 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 					// has already been force-closed by streamOnce's watchdog. Nudge the
 					// model to resume from where it left off rather than restart.
 					fmt.Fprintln(os.Stderr, "\n> 🔁 [System Nudge]: Stream stalled mid-generation — reconnecting and resuming...")
+					if budgetSpent(errClass) {
+						finalizeTurn()
+						return accumulatedContent.String() + content, accumulatedThinking.String() + thinking, workingMsgs, err
+					}
 					remindAiFunc("Your previous response stalled mid-generation and the connection was cut. Resume exactly from where you left off — do not repeat what you already said and do not restart the task. If it was already complete, reply 'Task completed'.")
 					continue
 				case "AI HAS STUCK LOOP":
+					// The counter check below only gates the TEXT of the nudge;
+					// the retry itself was unconditional, so a model that keeps
+					// looping re-enters the loop with no progress signal at all.
+					if budgetSpent(errClass) {
+						finalizeTurn()
+						return accumulatedContent.String() + content, accumulatedThinking.String() + thinking, workingMsgs, err
+					}
 					if repeatedPatternCount > config.MaxRepeatPattern {
 						repeatedPatternCount = 0
 						remindAiFunc("continue. You got into thinking LOOP. Get it out and TRY something else!")
@@ -211,6 +282,10 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 					workingMsgs = sanitizeMessagesForEndpoint(workingMsgs, st)
 					if st.total() > 0 {
 						charsetLog("llama-endpoint", "history", st)
+						if budgetSpent(errClass) {
+							finalizeTurn()
+							return accumulatedContent.String() + content, accumulatedThinking.String() + thinking, workingMsgs, err
+						}
 						remindAiFunc("continue. If completed replied with string 'Task completed'")
 						continue
 					}
@@ -277,12 +352,14 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 		} else {
 			foundAndExecToolCall = false // reset it here
 		}
-		// Append the assistant's tool-call turn
-		workingMsgs = append(workingMsgs, Message{
+		// Append the assistant's tool-call turn. sanitizeCapturedMessage keeps
+		// control bytes out of the stored payload, so a tool call this model
+		// just produced cannot come back later as JSON the endpoint refuses.
+		workingMsgs = append(workingMsgs, sanitizeCapturedMessage(Message{
 			Role:      "assistant",
 			Content:   content,
 			ToolCalls: toolCalls,
-		})
+		}))
 
 		// Execute each tool call via MCP
 		for _, tc := range toolCalls {
@@ -372,12 +449,16 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 
 			// Always append the tool result (including permission-denied errors) so the
 			// model receives a result for every tool call it made.
-			workingMsgs = append(workingMsgs, Message{
+			// Tool results are raw, uncontrolled text (file contents, command
+			// output: CRLF, ANSI, invalid UTF-8, zero-width). This is the main
+			// entry point for payload the endpoint will later choke on, so
+			// sanitize here rather than waiting for a rejection.
+			workingMsgs = append(workingMsgs, sanitizeCapturedMessage(Message{
 				Role:       "tool",
 				ToolCallID: tc.ID,
 				Name:       tc.Function.Name,
 				Content:    toolResult,
-			})
+			}))
 		}
 		// Tool results appended — loop back to call the model for its final response.
 	}
@@ -569,7 +650,7 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 		}
 
 		line := strings.TrimSpace(scanner.Text())
-		if config.DebugLevel == "2" {
+		if debugLevelAtLeast(config.DebugLevel, 2) {
 			debugFile.WriteString(line + "\n")
 			debugFile.Sync()
 		}
@@ -630,7 +711,7 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 						countSentencesWhenAILoop++
 						if !config.AutoNudgeDisabled && countSentencesWhenAILoop > 10 {
 							countSentencesWhenAILoop = 0
-							return fullContent.String(), thinkingContent.String(), []ToolCall{}, fmt.Errorf("AI HAS STUCK LOOP")
+							return fullContent.String(), thinkingContent.String(), []ToolCall{}, fmt.Errorf("%w", errStuckLoop)
 						}
 					}
 				}
@@ -650,12 +731,12 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 					}
 					if repeatedPatternCount > config.MaxRepeatPattern {
 						if !config.AutoNudgeDisabled {
-							return fullContent.String(), thinkingContent.String(), []ToolCall{}, fmt.Errorf("AI HAS STUCK LOOP")
+							return fullContent.String(), thinkingContent.String(), []ToolCall{}, fmt.Errorf("%w", errStuckLoop)
 						}
 					}
 					if randomSentenceCount > config.MaxRepeatPattern {
 						if !config.AutoNudgeDisabled {
-							return fullContent.String(), thinkingContent.String(), []ToolCall{}, fmt.Errorf("AI HAS STUCK LOOP")
+							return fullContent.String(), thinkingContent.String(), []ToolCall{}, fmt.Errorf("%w", errStuckLoop)
 						}
 					}
 				}
@@ -688,7 +769,7 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 
 			if !quiet && aiThoughtBecomeMentalPtn.MatchString(rc) {
 				if !config.AutoNudgeDisabled {
-					return fullContent.String(), thinkingContent.String(), []ToolCall{}, fmt.Errorf("AI HAS BECOME MENTAL")
+					return fullContent.String(), thinkingContent.String(), []ToolCall{}, fmt.Errorf("%w", errMentalLoop)
 				}
 			}
 			if !quiet {
@@ -780,7 +861,7 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 
 	// 1. Explicitly check your atomic watchdog flag first
 	if stalled.Load() {
-		return fullContent.String(), thinkingContent.String(), nil, fmt.Errorf("AI STREAM STALLED")
+		return fullContent.String(), thinkingContent.String(), nil, fmt.Errorf("%w", errStreamStalled)
 	}
 
 	// 2. Check if the parent context was canceled by the user/system
@@ -799,15 +880,23 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 	var errDetectMalformToolCall error = nil
 	for _, tc := range toolCallAccum {
 		if tc == nil || tc.Type != "function" || strings.TrimSpace(tc.Function.Name) == "" {
-			log.Printf("⚠️ Invalid - Type %s - Funcname %s\n ", tc.Type, tc.Function.Name)
-			errDetectMalformToolCall = fmt.Errorf("MALFORMED TOOL CALL")
+			// Guard the log: tc itself can be nil here (the accumulator keeps a
+			// nil entry when a delta never produced a function name), and
+			// reading tc.Type on a nil pointer panics — killing the whole run
+			// over one bad tool call.
+			if tc == nil {
+				log.Printf("⚠️ Invalid tool call: empty (no function name accumulated)")
+			} else {
+				log.Printf("⚠️ Invalid - Type %s - Funcname %s\n ", tc.Type, tc.Function.Name)
+			}
+			errDetectMalformToolCall = fmt.Errorf("%w", errMalformedToolCall)
 			continue
 		}
 
 		args := strings.TrimSpace(tc.Function.Arguments)
 		if args == "" {
 			fmt.Fprintf(os.Stderr, "\n> ⚠️ Ignoring incomplete tool call (missing args): %s\n", tc.Function.Name)
-			errDetectMalformToolCall = fmt.Errorf("MALFORMED TOOL CALL")
+			errDetectMalformToolCall = fmt.Errorf("%w", errMalformedToolCall)
 			continue
 		}
 
@@ -815,7 +904,7 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 		var tmp interface{}
 		if err := json.Unmarshal([]byte(args), &tmp); err != nil {
 			fmt.Fprintf(os.Stderr, "\n> ⚠️ Ignoring malformed tool call %s: %v\n", tc.Function.Name, err)
-			errDetectMalformToolCall = fmt.Errorf("MALFORMED TOOL CALL")
+			errDetectMalformToolCall = fmt.Errorf("%w", errMalformedToolCall)
 			continue
 		}
 
@@ -838,7 +927,7 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 				}
 			}
 		}
-		return fullContent.String(), thinkingContent.String(), toolCalls, fmt.Errorf("STREAM CUTOFF DETECTED")
+		return fullContent.String(), thinkingContent.String(), toolCalls, fmt.Errorf("%w", errStreamCutoff)
 	}
 	if errDetectMalformToolCall != nil && len(toolCalls) == 0 {
 		return fullContent.String(), thinkingContent.String(), toolCalls, errDetectMalformToolCall

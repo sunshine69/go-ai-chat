@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	u "github.com/sunshine69/golang-tools/utils"
 )
@@ -398,7 +399,7 @@ func buildStructuredSummary(msgs []Message) string {
 
 		text := extractText(m)
 		if len(text) > 400 {
-			text = text[:397] + "…"
+			text = cutBytesRuneSafe(text, 397) + "…"
 		}
 		if text != "" {
 			b.WriteString(text)
@@ -408,7 +409,7 @@ func buildStructuredSummary(msgs []Message) string {
 		for _, tc := range m.ToolCalls {
 			args := tc.Function.Arguments
 			if len(args) > 200 {
-				args = args[:197] + "…"
+				args = cutBytesRuneSafe(args, 197) + "…"
 			}
 			fmt.Fprintf(&b, "  [tool_call] %s(%s)\n", tc.Function.Name, args)
 		}
@@ -561,7 +562,16 @@ func dropOldestFromTail(tail []Message, minKeep int) []Message {
 		// Nothing droppable — force progress so the caller's loop cannot spin.
 		dropped = tail[1:]
 	}
-	return dropLeadingToolMsgs(dropped)
+	// A single unit (1 assistant tool_call + N parallel tool results) can be
+	// bigger than the window: dropping it whole, plus the orphan sweep that
+	// follows, can return a slice shorter than minKeep — or empty. The caller
+	// indexes [0] on the result, so an empty return is a hard panic.
+	dropped = dropLeadingToolMsgs(dropped)
+	if len(dropped) < minKeep && len(tail) >= minKeep {
+		// Not safe to return: give back the newest minKeep messages instead.
+		return tail[len(tail)-minKeep:]
+	}
+	return dropped
 }
 
 const truncMarker = "\n…[truncated to fit context limit]"
@@ -590,18 +600,33 @@ func truncateToTarget(msgs []Message, target int, protectedFrom ...int) []Messag
 	if target <= 0 || contextSize(msgs) <= target {
 		return msgs
 	}
+	// Deep copy: Message.ToolCalls is a slice header, so a flat copy(out, msgs)
+	// shares the backing array with the caller and every cut below silently
+	// rewrites the caller's live history (and the copy askAI took, and the
+	// slice loaded from the context file). Content is an interface holding
+	// either a string (immutable) or []ContentPart; []ContentPart is left
+	// alone below ("structured content is not half-written"), so cloning the
+	// tool-call slices is all that is needed.
 	out := make([]Message, len(msgs))
 	copy(out, msgs)
+	for i := range out {
+		if len(out[i].ToolCalls) > 0 {
+			out[i].ToolCalls = append([]ToolCall(nil), out[i].ToolCalls...)
+		}
+	}
 	markerTok := len(truncMarker) / 4
 
 	protectFrom := len(out)
 	if len(protectedFrom) > 0 && protectedFrom[0] >= 0 && protectedFrom[0] < len(out) {
 		protectFrom = protectedFrom[0]
 	}
-	// Legacy floor: at least the newest 3 messages stay out of the cut zone
-	// even when the caller passes no explicit boundary.
-	if len(out)-3 > protectFrom {
-		protectFrom = len(out) - 3
+	// Floor: when the caller gives no boundary, the newest 3 messages stay out
+	// of the cut zone. It may only ever move the boundary LEFT (widening the
+	// exempt zone) — never right. The old form (`len(out)-3 > protectFrom`)
+	// moved it right and cut messages the caller had explicitly protected,
+	// i.e. it shredded the question-anchored tail.
+	if n3 := len(out) - 3; n3 >= 0 && n3 < protectFrom {
+		protectFrom = n3
 	}
 	bySize := func(idx []int) []int {
 		sort.SliceStable(idx, func(a, b int) bool {
@@ -621,7 +646,14 @@ func truncateToTarget(msgs []Message, target int, protectedFrom ...int) []Messag
 			newer = append(newer, i)
 		}
 	}
-	order := append(bySize(older), bySize(newer)...)
+	// Priority: biggest of the older region first, then the protected window
+	// OLDEST-FIRST (not biggest-first) so the newest turns — the live ask and
+	// its answers — are the last thing damaged, then summaries as the very
+	// last resort. The protected window stays in the cut order so a context
+	// whose only oversized payload lives inside it can still converge; keeping
+	// it exempt entirely would leave trimContext permanently over target.
+	sort.SliceStable(newer, func(a, b int) bool { return newer[a] < newer[b] })
+	order := append(bySize(older), newer...)
 	order = append(order, bySize(summaries)...)
 
 	over := contextSize(out) - target
@@ -642,12 +674,14 @@ func truncateToTarget(msgs []Message, target int, protectedFrom ...int) []Messag
 		minKeep := markerTok + 8
 
 		// Keep tool-call IDs intact (tool results reference them) and shrink
-		// oversized arguments only.
+		// oversized arguments only — and shrink them STRUCTURALLY. Cutting the
+		// arguments string at a raw byte offset produces invalid JSON containing
+		// a raw control byte (the marker starts with \n inside a string
+		// literal): exactly the payload llama-server's strict parser rejects.
+		// The compressor used to be the author of that poison.
 		for j := range m.ToolCalls {
 			args := m.ToolCalls[j].Function.Arguments
 			argsTok := len(args) / 4
-			// Largest content budget that still lands the payload at or under
-			// the target. Re-measure per message: earlier ones are already cut.
 			budget := argsTok - markerTok - over
 			if budget < minKeep {
 				budget = minKeep
@@ -655,8 +689,12 @@ func truncateToTarget(msgs []Message, target int, protectedFrom ...int) []Messag
 			if budget >= argsTok {
 				continue
 			}
-			m.ToolCalls[j].Function.Arguments = cutToFit(args, budget)
-			over -= argsTok - (budget + markerTok)
+			cut, ok := truncateJSONArgs(args, budget)
+			if !ok {
+				continue // not shrinkable without breaking JSON — leave intact
+			}
+			m.ToolCalls[j].Function.Arguments = cut
+			over -= argsTok - len(cut)/4
 		}
 
 		text, isString := m.Content.(string)
@@ -686,6 +724,89 @@ func truncateToTarget(msgs []Message, target int, protectedFrom ...int) []Messag
 
 const summaryPrefix = "[Conversation summary"
 
+// truncJSONMarker is the marker used INSIDE a JSON string value. Unlike
+// truncMarker it contains no raw control byte, so the document stays valid.
+const truncJSONMarker = "…[truncated]"
+
+// truncateJSONArgs shrinks a tool call's `arguments` JSON document to
+// roughly budgetTok tokens WITHOUT breaking it. Strategy: decode, then shrink
+// the largest string *values* (that is where the bulk lives — file contents,
+// command text) with a rune-safe cut that keeps the document well-formed.
+// Structural bytes, numbers, bools and nesting are never touched.
+//
+// Returns ok=false when the document cannot be parsed or cannot be shrunk
+// enough; the caller then leaves the arguments alone rather than corrupting
+// them. A truncated tool call is a lie the model cannot act on — a valid but
+// oversized payload is recoverable, an invalid one poisons every later turn.
+func truncateJSONArgs(args string, budgetTok int) (string, bool) {
+	trimmed := strings.TrimSpace(args)
+	if trimmed == "" || trimmed[0] != '{' {
+		return "", false
+	}
+	if !json.Valid([]byte(trimmed)) {
+		return "", false // already broken upstream: repairing is not ours to attempt
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return "", false
+	}
+	budgetBytes := budgetTok * 4
+	// Try progressively smaller string budgets until we fit or run out.
+	for strBudget := budgetBytes; strBudget >= 16; strBudget = strBudget * 3 / 4 {
+		shrinkStrings(v, strBudget)
+		out, err := json.Marshal(v)
+		if err != nil {
+			return "", false
+		}
+		if len(out)/4 <= budgetTok {
+			return string(out), true
+		}
+	}
+	return "", false
+}
+
+// shrinkStrings walks a decoded JSON value and cuts every string longer than
+// maxBytes to a rune boundary plus a marker. Re-run repeatedly (the walk
+// rebuilds nothing, so shrinking is monotonic).
+func shrinkStrings(v any, maxBytes int) {
+	switch t := v.(type) {
+	case map[string]any:
+		for k, val := range t {
+			if s, ok := val.(string); ok {
+				if len(s) > maxBytes {
+					t[k] = cutBytesRuneSafe(s, maxBytes-len(truncJSONMarker)) + truncJSONMarker
+				}
+				continue
+			}
+			shrinkStrings(val, maxBytes)
+		}
+	case []any:
+		for i, val := range t {
+			if s, ok := val.(string); ok {
+				if len(s) > maxBytes {
+					t[i] = cutBytesRuneSafe(s, maxBytes-len(truncJSONMarker)) + truncJSONMarker
+				}
+				continue
+			}
+			shrinkStrings(val, maxBytes)
+		}
+	}
+}
+
+// cutBytesRuneSafe truncates to at most maxBytes without splitting a rune.
+func cutBytesRuneSafe(s string, maxBytes int) string {
+	if maxBytes <= 0 || maxBytes >= len(s) {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
 // cutToFit keeps the first `budgetTok` tokens of text. The point of a long
 // payload is usually at one of its two ends, so half the budget goes to the
 // head and half to the tail.
@@ -697,9 +818,19 @@ func cutToFit(text string, budgetTok int) string {
 	mid := keep / 2
 	tailKeep := keep - mid - len(truncMarker)
 	if tailKeep > 0 {
-		return text[:mid] + truncMarker + text[len(text)-tailKeep:]
+		// Both cuts must land on rune boundaries: cutting at an arbitrary byte
+		// offset emits invalid UTF-8, which strict backends reject outright.
+		head := cutBytesRuneSafe(text, mid)
+		start := len(text) - tailKeep
+		if start < len(head) {
+			start = len(head)
+		}
+		for start < len(text) && !utf8.RuneStart(text[start]) {
+			start++
+		}
+		return head + truncMarker + text[start:]
 	}
-	return text[:mid] + truncMarker
+	return cutBytesRuneSafe(text, mid) + truncMarker
 }
 
 // textOf returns the text payload of a message, "" for structured content.

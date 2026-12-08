@@ -19,6 +19,13 @@ package main
 //	U+000A (LF) must be escaped to \\u000A or \\n; last read: '\"pa<U+000A>'",
 //	"type":"server_error"}}
 //
+// Note the layering, because it is why this is invisible locally: `arguments`
+// is a JSON *string* inside the request body, so json.Marshal escapes the raw
+// LF for the OUTER layer and our own client round-trips it happily. It is the
+// INNER document — the one llama-server re-parses after the chat template
+// echoes the turn back — that is invalid. So the payload looks fine in every
+// log and round-trip until the endpoint refuses it.
+//
 // The server-side sanitizer (mcp/charset.go) can never see this: it repairs
 // INBOUND MCP requests, while the poison sits in the conversation history
 // this package POSTs to the chat-completions endpoint. ONE polluted
@@ -47,6 +54,8 @@ package main
 // separate modules, so the code is duplicated rather than shared.
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -54,6 +63,15 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+)
+
+// Structural repairs are counted in the same stats map as character repairs,
+// under negative sentinels (no real rune is negative) so charName renders them
+// as words rather than "U+XXXX".
+const (
+	runeStructuralString rune = -1
+	runeStructuralDoc    rune = -2
+	runeStructuralEscape rune = -3
 )
 
 // errEndpointParse tags the "server rejected our own history as unparseable
@@ -153,6 +171,12 @@ func charName(r rune) string {
 		return "IDEO-SP"
 	case 0xFFFD:
 		return "BAD-BYTE"
+	case runeStructuralString:
+		return "CLOSE-STRING"
+	case runeStructuralDoc:
+		return "CLOSE-DOC"
+	case runeStructuralEscape:
+		return "FIX-ESCAPE"
 	}
 	return fmt.Sprintf("U+%04X", r)
 }
@@ -177,6 +201,29 @@ func sanitizeStringValue(s string, r *charStats) string {
 				}
 				b.WriteByte('\n')
 				r.add('\r')
+				i++
+				continue
+			}
+			if c == 0x1B {
+				// ANSI/terminal escape sequence: tool output is full of them
+				// (coloured compiler errors, progress bars). Removing only the
+				// ESC byte would leave "[31m" noise behind, so drop the whole
+				// sequence.
+				if next := consumeEscapeSeq(s, i); next > i+1 {
+					r.add(0x1B)
+					i = next
+					continue
+				}
+				r.add(0x1B) // lone ESC: nothing to consume, drop the byte
+				i++
+				continue
+			}
+			if (c < 0x20 && c != '\n' && c != '\t') || c == 0x7F {
+				// Remaining C0 controls and DEL: never meaningful in chat
+				// content, and exactly the bytes a strict JSON string parser
+				// rejects. Drop them (NUL from a binary file read is the
+				// common case).
+				r.add(rune(c))
 				i++
 				continue
 			}
@@ -261,19 +308,137 @@ func isWordRune(r rune) bool {
 		r > 0x7F // letters of every script
 }
 
+// needsCharsetScan is the zero-overhead gate: a string made only of printable
+// ASCII and \n / \t needs no work, and that is the overwhelming majority of
+// traffic. Everything else (any non-ASCII rune, CR, ESC, NUL, DEL, other C0
+// controls) goes through the full pass.
 func needsCharsetScan(s string) bool {
 	for i := 0; i < len(s); i++ {
-		if s[i] >= utf8.RuneSelf || s[i] == '\r' {
+		c := s[i]
+		if c >= utf8.RuneSelf || c == '\r' || c == 0x7F {
+			return true
+		}
+		if c < 0x20 && c != '\n' && c != '\t' {
 			return true
 		}
 	}
 	return false
 }
 
+// consumeEscapeSeq returns the index just past a terminal escape sequence
+// starting at s[i] == 0x1B. It understands CSI (ESC [ … final byte 0x40-0x7E),
+// OSC (ESC ] … BEL or ST) and the two-byte Fe escapes (ESC X). Returns i+1 for
+// anything it cannot classify, i.e. drop just the ESC byte.
+func consumeEscapeSeq(s string, i int) int {
+	if i+1 >= len(s) {
+		return i + 1
+	}
+	switch s[i+1] {
+	case '[': // CSI: parameter/intermediate bytes, then one final byte
+		j := i + 2
+		for j < len(s) {
+			c := s[j]
+			if c >= 0x40 && c <= 0x7E { // final byte
+				return j + 1
+			}
+			if c < 0x20 || c == 0x7F { // broken sequence
+				return j
+			}
+			j++
+		}
+		return j
+	case ']': // OSC: terminated by BEL or ESC \
+		for j := i + 2; j < len(s); j++ {
+			if s[j] == 0x07 {
+				return j + 1
+			}
+			if s[j] == 0x1B && j+1 < len(s) && s[j+1] == '\\' {
+				return j + 2
+			}
+		}
+		return len(s)
+	default: // ESC + single char (Fe escape): two bytes
+		return i + 2
+	}
+}
+
+// ---------------------------------------------------------------------------
+// repairTruncatedJSON closes an unterminated string literal and balances
+// brackets so a structurally truncated document (the compressor used to cut
+// arguments at raw byte offsets) can be re-parsed. The escaping pass alone
+// cannot do this: escaping an LF inside a literal that was never closed still
+// yields "unexpected end of input".
+func repairTruncatedJSON(raw []byte, st *charStats) []byte {
+	out := raw
+	if last, inStr := scanJSONState(raw); inStr {
+		if last == '\\' { // dangling escape at the cut point
+			out = append(append([]byte(nil), out[:len(out)-1]...), 'n')
+			st.add(runeStructuralEscape)
+		}
+		out = append(out, '"')
+		st.add(runeStructuralString)
+		if bal := jsonBracketBalance(out); bal > 0 {
+			out = append(out, []byte(strings.Repeat("]", bal))...)
+		} else if bal < 0 {
+			out = append([]byte(strings.Repeat("[", -bal)), out...)
+		}
+		out = append(out, '}')
+		st.add(runeStructuralDoc)
+	}
+	return out
+}
+
+// scanJSONState returns the last byte of raw and whether a string literal is
+// open at the end of the input.
+func scanJSONState(raw []byte) (last byte, openString bool) {
+	inStr, escaped := false, false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		last = c
+		switch {
+		case inStr && escaped:
+			escaped = false
+		case inStr && c == '\\':
+			escaped = true
+		case inStr && c == '"':
+			inStr = false
+		case !inStr && c == '"':
+			inStr = true
+		}
+	}
+	return last, inStr
+}
+
+// jsonBracketBalance counts unclosed '[' minus unclosed ']', ignoring brackets
+// inside string literals.
+func jsonBracketBalance(raw []byte) int {
+	bal, inStr, escaped := 0, false, false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case inStr && escaped:
+			escaped = false
+		case inStr && c == '\\':
+			escaped = true
+		case inStr && c == '"':
+			inStr = false
+		case !inStr && c == '"':
+			inStr = true
+		case !inStr && c == '[':
+			bal++
+		case !inStr && c == ']':
+			bal--
+		}
+	}
+	return bal
+}
+
 // ---------------------------------------------------------------------------
 // Wire-level pass (tool-call arguments): escape raw control chars inside
 // string literals so llama-server's strict JSON parser can read the history
-// back. Structural bytes and already-escaped pairs are untouched.
+// back. Structural bytes and already-escaped pairs are untouched. Control
+// bytes OUTSIDE a string literal are dropped — they are never valid JSON
+// whitespace and a strict parser rejects them outright.
 // ---------------------------------------------------------------------------
 
 func sanitizeStringLiterals(raw []byte, st *charStats) []byte {
@@ -284,8 +449,24 @@ func sanitizeStringLiterals(raw []byte, st *charStats) []byte {
 		c := raw[i]
 		switch {
 		case inStr && escaped:
-			out = append(out, c)
+			// A control byte directly after a backslash is a BROKEN escape
+			// (`\` + raw LF), not an escaped pair — that is what a byte-offset
+			// truncation leaves behind. Passing it through verbatim keeps the
+			// document unparseable, so repair it: drop the dangling backslash
+			// and emit the canonical escape for the control byte.
+			if c < 0x20 {
+				if n := len(out); n > 0 && out[n-1] == '\\' {
+					out = out[:n-1] // drop the dangling backslash
+				}
+				out = appendControlEscape(out, c, st)
+			} else {
+				out = append(out, c)
+			}
 			escaped = false
+		case !inStr && c < 0x20:
+			// Control bytes outside a string literal are never valid JSON
+			// whitespace; a strict parser rejects them. Drop them.
+			st.add(rune(c))
 		case inStr && c == '\\':
 			out = append(out, c)
 			escaped = true
@@ -299,28 +480,32 @@ func sanitizeStringLiterals(raw []byte, st *charStats) []byte {
 			// Raw control char inside the string literal: emit its canonical
 			// escape. The decoded value is identical to what the model meant;
 			// only the wire form is repaired. CRLF pairs collapse to one \n.
-			switch c {
-			case '\r':
-				if i+1 < len(raw) && raw[i+1] == '\n' {
-					i++ // swallow the LF; one \n is emitted below
-				}
-				out = append(out, '\\', 'n')
-				st.add('\r')
-			case '\n':
-				out = append(out, '\\', 'n')
-				st.add('\n')
-			case '\t':
-				out = append(out, '\\', 't')
-				st.add('\t')
-			default:
-				out = append(out, '\\', 'u', '0', '0', hexDigit(c>>4), hexDigit(c&0xF))
-				st.add(rune(c))
+			if c == '\r' && i+1 < len(raw) && raw[i+1] == '\n' {
+				i++ // swallow the LF; one \n is emitted below
 			}
+			out = appendControlEscape(out, c, st)
 		default:
 			out = append(out, c)
 		}
 	}
 	return out
+}
+
+// appendControlEscape emits the canonical JSON escape for a raw control byte
+// and records the hit. CRLF collapsing is handled by the caller (it needs the
+// lookahead).
+func appendControlEscape(out []byte, c byte, st *charStats) []byte {
+	switch c {
+	case '\r', '\n':
+		st.add(rune(c))
+		return append(out, '\\', 'n')
+	case '\t':
+		st.add('\t')
+		return append(out, '\\', 't')
+	default:
+		st.add(rune(c))
+		return append(out, '\\', 'u', '0', '0', hexDigit(c>>4), hexDigit(c&0xF))
+	}
 }
 
 func hexDigit(v byte) byte {
@@ -334,20 +519,30 @@ func hexDigit(v byte) byte {
 // raw 0x00-0x1F bytes inside string literals become canonical escapes, making
 // the value parseable by strict JSON parsers (nlohmann/json in llama-server).
 // Values without raw control bytes are returned untouched.
+//
+// Must stay IDEMPOTENT: askAI's retry path can call this repeatedly over the
+// same history, and a sanitizer that re-encodes an already-valid document
+// stacks escape layers onto it (turning {"a":"b"} into "{\"a\":\"b\"}" — a
+// JSON *string*, not an object) and permanently shreds the saved context.
+// Guard: an input that already parses is returned untouched.
 func sanitizeToolCallArguments(args string, st *charStats) string {
-	hasCtrl := false
-	for i := 0; i < len(args); i++ {
-		if args[i] < 0x20 {
-			hasCtrl = true
-			break
+	if json.Valid([]byte(args)) {
+		return args // already parseable — nothing to repair, never re-encode
+	}
+	fixed := sanitizeStringLiterals([]byte(args), st)
+	if !bytes.Equal(fixed, []byte(args)) {
+		if json.Valid(fixed) {
+			return string(fixed)
 		}
 	}
-	if !hasCtrl {
-		return args
+	// The escaping pass was not enough: the document is structurally broken,
+	// not merely mis-escaped (an unterminated literal whose tail was chopped
+	// off). Close it so the retry can parse it.
+	repaired := repairTruncatedJSON(fixed, st)
+	if json.Valid(repaired) {
+		return string(repaired)
 	}
-	before := st.total()
-	fixed := sanitizeStringLiterals([]byte(args), st)
-	if st.total() == before {
+	if bytes.Equal(fixed, []byte(args)) {
 		return args // nothing inside a string literal; don't touch structure
 	}
 	return string(fixed)
@@ -382,22 +577,41 @@ func sanitizeMessagesForEndpoint(msgs []Message, st *charStats) []Message {
 			}
 		}
 		if len(m.ToolCalls) > 0 {
-			fixed.ToolCalls = make([]ToolCall, len(m.ToolCalls))
+			// Copy the whole slice first: the loop below only touches the two
+			// string fields. Assigning into a fresh slice without copying first
+			// silently zeroed ID/Type/Index, and a tool_call with an empty ID
+			// can never be matched to its tool result again — the endpoint
+			// rejects such a history outright ("tool_call_id not found"), which
+			// is a second, self-inflicted poisoning path.
+			fixed.ToolCalls = append([]ToolCall(nil), m.ToolCalls...)
 			for i, tc := range m.ToolCalls {
-				fct := tc.Function
 				if args := sanitizeToolCallArguments(tc.Function.Arguments, st); args != tc.Function.Arguments {
-					fct.Arguments = args
+					fixed.ToolCalls[i].Function.Arguments = args
 				}
 				if name := sanitizeStringValue(tc.Function.Name, st); name != tc.Function.Name {
-					fct.Name = name
+					fixed.ToolCalls[i].Function.Name = name
 				}
-				fixed.ToolCalls[i].Function = fct
-				// Index / ID / Type / ExtraContent pass through as-is.
+				// Index / ID / Type / ExtraContent pass through untouched.
 			}
 		}
+
 		out = append(out, fixed)
 	}
 	return out
+}
+
+// sanitizeCapturedMessage runs both passes over one message as it is captured
+// into the history. askAI's endpoint-rejection handler only sanitizes *after*
+// llama-server has already refused the payload, which costs a wasted request
+// per poisoned turn — and one polluted turn keeps failing every later request.
+// Cleaning at capture is cheap (both passes short-circuit on clean strings)
+// and is the only place the poison can be removed BEFORE it is written to the
+// context file, where it otherwise survives across sessions.
+func sanitizeCapturedMessage(m Message) Message {
+	st := newCharStats()
+	out := sanitizeMessagesForEndpoint([]Message{m}, st)
+	charsetLog("capture", "message", st)
+	return out[0]
 }
 
 // ---------------------------------------------------------------------------

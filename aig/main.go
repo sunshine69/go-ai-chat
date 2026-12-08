@@ -152,7 +152,7 @@ func main() {
 		printHelp(helpKind)
 		os.Exit(0)
 	}
-	if config.Debug && debugFile == nil && config.DebugLevel >= "2" {
+	if config.Debug && debugFile == nil && debugLevelAtLeast(config.DebugLevel, 2) {
 		debugFile, _ = os.OpenFile("aig_stream_debug.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
 	}
 	defer func() {
@@ -1178,7 +1178,7 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 			config.Debug = true
 			config.DebugLevel = strings.TrimSpace(arg)
 		}
-		if config.Debug && debugFile == nil && config.DebugLevel >= "2" {
+		if config.Debug && debugFile == nil && debugLevelAtLeast(config.DebugLevel, 2) {
 			debugFile, _ = os.OpenFile("aig_stream_debug.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
 		}
 		if !nonInteractive {
