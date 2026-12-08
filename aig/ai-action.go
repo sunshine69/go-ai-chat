@@ -304,7 +304,13 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 			continue
 		}
 		// Wrong tool call format, which not captured by xml tool call etc. qwen flash sometimes
-		ptn := regexp.MustCompile(`(?ms)^.*(\<tool_call\>|\<invoke [^\>]*\>).*(\<\/tool_call\>|\<\/invoke\>)`)
+		// Assembled from character codes so this source never contains the literal
+		// tool-call markup (the old inline pattern hand-escaped angle brackets).
+		const (
+			lt = "\u003C" // less-than
+			gt = "\u003E" // greater-than
+		)
+		ptn := regexp.MustCompile(`(?ms)^.*(` + lt + `?tool_call` + gt + `|` + lt + `?invoke [^` + gt + `]*` + gt + `).*(` + lt + `/tool_call` + gt + `|` + lt + `/invoke` + gt + `)`)
 		if ptn.MatchString(content) {
 			fmt.Fprintln(os.Stderr, "\n> ⚡ [System Nudge]: Wrong tool_call. Forcing execution in 5 secs...")
 			time.Sleep(5 * time.Second)
