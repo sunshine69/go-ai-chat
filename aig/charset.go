@@ -600,6 +600,16 @@ func sanitizeMessagesForEndpoint(msgs []Message, st *charStats) []Message {
 	return out
 }
 
+// Deliberately NOT applied to user-role messages. User content is a plain
+// string field: json.Marshal escapes it for the OUTER request layer and the
+// endpoint never re-parses it. The poison this file fixes is specific to
+// ToolCalls[].Function.Arguments, which is a JSON document *inside* a JSON
+// string and therefore gets decoded twice — the inner decode is the one
+// llama-server's strict parser refuses. Adding value-level sanitizing to user
+// text would mangle paste content (ANSI, tabs, CRLF from terminals) for zero
+// protocol benefit. If a user pastes hostile bytes, that is their problem,
+// not the transport's.
+//
 // sanitizeCapturedMessage runs both passes over one message as it is captured
 // into the history. askAI's endpoint-rejection handler only sanitizes *after*
 // llama-server has already refused the payload, which costs a wasted request
