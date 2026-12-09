@@ -655,8 +655,25 @@ func truncateToTarget(msgs []Message, target int, protectedFrom ...int) []Messag
 			if budget >= argsTok {
 				continue
 			}
-			m.ToolCalls[j].Function.Arguments = cutToFit(args, budget)
-			over -= argsTok - (budget + markerTok)
+			// JSON-aware cut: the generic cutToFit splices mid-string and
+			// leaves an unclosed quote inside the arguments literal, which
+			// the endpoint then rejects on EVERY later request ("missing
+			// closing quote") — the poison survives sanitize (nothing is a
+			// raw control char to escape) and pollutes the saved context.
+			cut := cutToFitJSON(args, budget)
+			// Account for the REAL saving, not the budget estimate: the JSON
+			// cut can keep the payload smaller than budgeted (dropped members,
+			// "{}" fallback) or larger (escape expansion inside kept values).
+			// Estimating with the budget let `over` drift, so the loop thought
+			// the target was reached while the payload was still over — and
+			// the next turn's compression minted yet another mid-string cut.
+			// The cut never lands above the budget minus the marker reserve,
+			// so the saving is never negative and the loop always progresses.
+			saved := argsTok - len(cut)/4
+			if saved > 0 {
+				over -= saved
+			}
+			m.ToolCalls[j].Function.Arguments = cut
 		}
 
 		text, isString := m.Content.(string)
@@ -673,8 +690,12 @@ func truncateToTarget(msgs []Message, target int, protectedFrom ...int) []Messag
 			out[i] = m
 			continue
 		}
-		m.Content = cutToFit(text, budget)
-		over -= contentTok - (budget + markerTok)
+		cut := cutToFit(text, budget)
+		m.Content = cut
+		saved := contentTok - len(cut)/4
+		if saved > 0 {
+			over -= saved
+		}
 		out[i] = m
 	}
 	if contextSize(out) > target {

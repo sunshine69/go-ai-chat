@@ -505,6 +505,8 @@ func runREPLWithShell(history *[]Message, shell *readline.Shell, histFile string
 						idx, err := strconv.Atoi(parts[1])
 						if err != nil {
 							fmt.Fprintln(os.Stderr, "⚠️ Second arg should be a conversation index number. Run /h to see history.")
+						} else if idx < 1 || idx > len(*history) {
+							fmt.Fprintf(os.Stderr, "⚠️ Index %d out of range (history has %d messages).\n", idx, len(*history))
 						} else {
 							msg := (*history)[idx-1]
 							switch v := msg.Content.(type) {
@@ -618,6 +620,22 @@ func loadHistory(filePath string, historyPtr *[]Message) error {
 	_msg := []Message{*loadSystemMsg(config.Model)}
 	_msg = append(_msg, RemoveSystemMessage(h).History...)
 	h.History = _msg
+	// Self-heal on load: a context file saved by an older build can already
+	// hold poison (tool-call arguments cut mid-string by the old text-only
+	// truncation, raw control bytes inside argument literals, empty type/id
+	// fields). Repairing it here means the very first request of the session
+	// starts clean instead of being rejected once before the reactive path
+	// gets a chance — and the repaired copy is what gets saved back.
+	st := newCharStats()
+	repaired := repairToolCallsForEndpoint(h.History)
+	repaired = sanitizeMessagesForEndpoint(repaired, st)
+	if st.total() > 0 {
+		charsetLog("llama-endpoint", "load", st)
+	}
+	if !sameMessages(repaired, h.History) {
+		fmt.Fprintln(os.Stderr, "🧹 Loaded history contained damaged tool calls — repaired before first request.")
+		h.History = repaired
+	}
 	*historyPtr = h.History
 	return nil
 }
@@ -994,12 +1012,11 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 				firstUserMsg = "untitled"
 			}
 
-			oldName := generateContextName(firstUserMsg)
 			if !nonInteractive {
 				if err := saveHistory(); err != nil {
 					fmt.Fprintf(os.Stderr, "⚠️  Could not save current session: %v\n", err)
 				} else {
-					fmt.Fprintf(os.Stderr, "✅ Saved current session to: %s\n", oldName)
+					fmt.Fprintf(os.Stderr, "✅ Saved current session to: %s\n", filepath.Base(currentContextPath))
 				}
 			}
 		}
@@ -1205,7 +1222,11 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 			systemprompt := strings.Join(parts[1:], " ")
 			systemMsg = &Message{Role: "system", Content: systemprompt}
 		}
-		os.WriteFile(filepath.Join(homeDir, config.Model+".system"), []byte(systemMsg.Content.(string)), 0o640)
+		if sysText, ok := systemMsg.Content.(string); ok {
+			os.WriteFile(filepath.Join(homeDir, config.Model+".system"), []byte(sysText), 0o640)
+		} else {
+			fmt.Fprintln(os.Stderr, "⚠️ System content is not plain text — not persisted to the .system file")
+		}
 		fmt.Fprintln(os.Stderr, "✅ System prompt added")
 		*history = []Message{*systemMsg}
 

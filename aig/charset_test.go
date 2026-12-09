@@ -181,3 +181,52 @@ func TestSanitizeMessagesForEndpoint_EndToEnd(t *testing.T) {
 		t.Fatal("input messages were mutated")
 	}
 }
+// A generic "Failed to parse messages" rejection that is NOT about tool-call
+// shape must not enter the unsupported-tool-call repair class: the structural
+// pass cannot fix it and the retry would just loop until the budget died.
+func TestIsUnsupportedToolCallError_GenericParseMessagesNotMatched(t *testing.T) {
+	for _, other := range []error{
+		fmt.Errorf("API Error: Failed to parse messages: unknown role at index 3"),
+		fmt.Errorf("API Error: Failed to parse messages: malformed tool result payload"),
+	} {
+		if isUnsupportedToolCallError(other) {
+			t.Fatalf("false positive for %v", other)
+		}
+	}
+}
+
+// Two id-less tool results after one assistant tool-call turn must pair
+// positionally: result k gets the k-th synthesized call id. The old
+// backfill counted every tool message in the whole slice, so the second
+// result was never paired (k too large) and stayed dangling.
+func TestRepairToolCallsForEndpoint_MultipleOrphanResultsPairPositionally(t *testing.T) {
+	msgs := []Message{
+		{Role: "user", Content: "run two things"},
+		{Role: "assistant", ToolCalls: []ToolCall{
+			{ID: "", Type: "", Function: struct {
+				Name      string `json:"name"`
+				Arguments string `json:"arguments"`
+			}{Name: "a", Arguments: `{}`}},
+			{ID: "", Type: "", Function: struct {
+				Name      string `json:"name"`
+				Arguments string `json:"arguments"`
+			}{Name: "b", Arguments: `{}`}},
+		}},
+		{Role: "tool", ToolCallID: "", Name: "a", Content: "res-a"},
+		{Role: "tool", ToolCallID: "", Name: "b", Content: "res-b"},
+	}
+
+	fixed := repairToolCallsForEndpoint(msgs)
+
+	callA := fixed[1].ToolCalls[0]
+	callB := fixed[1].ToolCalls[1]
+	if fixed[2].ToolCallID != callA.ID {
+		t.Errorf("first result id %q not paired with first call id %q", fixed[2].ToolCallID, callA.ID)
+	}
+	if fixed[3].ToolCallID != callB.ID {
+		t.Errorf("second result id %q not paired with second call id %q", fixed[3].ToolCallID, callB.ID)
+	}
+	if callA.ID == callB.ID {
+		t.Errorf("synthetic ids collided: %q", callA.ID)
+	}
+}

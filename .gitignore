@@ -1,3 +1,4 @@
+aig/aig
 **/testdata/**
 .aig*
 .playwright-mcp/**

@@ -47,6 +47,7 @@ package main
 // separate modules, so the code is duplicated rather than shared.
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -96,14 +97,19 @@ func isEndpointParseError(err error) bool {
 // Observed when a stored assistant tool call has "id":"" and "type":"" —
 // llama.cpp's parser switches on the type tag and refuses an empty one.
 // Deliberately narrow: only this structure-rejection class matches, never a
-// generic 500.
+// generic 500. The bare "failed to parse messages" prefix is NOT enough on
+// its own — llama-server uses the same prefix for other message-level parse
+// failures (unknown roles, malformed tool results), which the structural
+// repair cannot fix and which would then loop until the retry budget died.
+// Only the "unsupported tool call type" rejection (optionally with the
+// offending JSON appended) belongs to this class.
 func isUnsupportedToolCallError(err error) bool {
 	if err == nil {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "unsupported tool call") ||
-		strings.Contains(msg, "failed to parse messages")
+	return strings.Contains(msg, "unsupported tool call type") ||
+		strings.Contains(msg, "unsupported tool call")
 }
 
 // ---------------------------------------------------------------------------
@@ -350,6 +356,41 @@ func sanitizeStringLiterals(raw []byte, st *charStats) []byte {
 			out = append(out, c)
 		}
 	}
+	// Unterminated string literal: the payload ends while still inside a
+	// quote (a stored tool-call argument cut mid-string, or a stream that
+	// stopped mid-call). Strict JSON parsers reject the whole history with
+	// "missing closing quote" and the control-char pass above never sees a
+	// byte to escape — so the poison survives every sanitize round and the
+	// turn dies with "nothing in it was repairable". Close the literal and
+	// any enclosing containers so the value parses again.
+	if inStr {
+		out = append(out, '"')
+		st.add('"')
+		depth := 0
+		inStr2, escaped := false, false
+		for _, c := range out {
+			switch {
+			case inStr2 && escaped:
+				escaped = false
+			case inStr2 && c == '\\':
+				escaped = true
+			case inStr2 && c == '"':
+				inStr2 = false
+			case !inStr2 && c == '"':
+				inStr2 = true
+			case !inStr2 && (c == '{' || c == '['):
+				depth++
+			case !inStr2 && (c == '}' || c == ']'):
+				if depth > 0 {
+					depth--
+				}
+			}
+		}
+		for depth > 0 {
+			out = append(out, '}')
+			depth--
+		}
+	}
 	return out
 }
 
@@ -361,18 +402,39 @@ func hexDigit(v byte) byte {
 }
 
 // sanitizeToolCallArguments repairs one tool call's `arguments` JSON string:
-// raw 0x00-0x1F bytes inside string literals become canonical escapes, making
-// the value parseable by strict JSON parsers (nlohmann/json in llama-server).
-// Values without raw control bytes are returned untouched.
+// raw 0x00-0x1F bytes inside string literals become canonical escapes, and a
+// string literal left unterminated by a mid-string cut gets its closing
+// quote — making the value parseable by strict JSON parsers (nlohmann/json
+// in llama-server). Values that are already clean JSON are returned untouched.
 func sanitizeToolCallArguments(args string, st *charStats) string {
-	hasCtrl := false
+	needsWirePass := false
 	for i := 0; i < len(args); i++ {
 		if args[i] < 0x20 {
-			hasCtrl = true
+			needsWirePass = true
 			break
 		}
 	}
-	if !hasCtrl {
+	// Unterminated trailing string literal (a stored argument cut mid-string
+	// by context truncation): the control-char scan alone never fires, yet
+	// the endpoint rejects the whole history with "missing closing quote".
+	if !needsWirePass {
+		inStr, escaped := false, false
+		for i := 0; i < len(args); i++ {
+			c := args[i]
+			switch {
+			case inStr && escaped:
+				escaped = false
+			case inStr && c == '\\':
+				escaped = true
+			case inStr && c == '"':
+				inStr = false
+			case !inStr && c == '"':
+				inStr = true
+			}
+		}
+		needsWirePass = inStr
+	}
+	if !needsWirePass {
 		return args
 	}
 	before := st.total()
@@ -412,6 +474,15 @@ func repairToolCallShape(tc *ToolCall, syntheticID func() string) bool {
 		tc.Function.Arguments = "{}"
 		changed = true
 	}
+	// A stored call whose arguments string is unparseable JSON (cut mid-string
+	// by context truncation, or a stream that stopped mid-call) is rejected by
+	// the endpoint on every later request. Replace it with an empty object —
+	// the tool result message still carries the real outcome for the model.
+	var tmp interface{}
+	if err := json.Unmarshal([]byte(tc.Function.Arguments), &tmp); err != nil {
+		tc.Function.Arguments = "{}"
+		changed = true
+	}
 	return changed
 }
 
@@ -423,6 +494,12 @@ func repairToolCallShape(tc *ToolCall, syntheticID func() string) bool {
 //
 // Reactive counterpart of errUnsupportedToolCall: run only after the server
 // proved the stored history was structurally rejected.
+//
+// The backfill counter counts only the tool results appended since the last
+// assistant tool-call turn — the previous version counted every tool message
+// in the whole output slice, so a second id-less tool result after any earlier
+// tool result ever was mispaired (k too large → id never backfilled, or
+// worse, paired with the wrong call).
 func repairToolCallsForEndpoint(msgs []Message) []Message {
 	n := 0
 	syntheticID := func() string {
@@ -430,15 +507,18 @@ func repairToolCallsForEndpoint(msgs []Message) []Message {
 		return fmt.Sprintf("aigcall-%04d", n)
 	}
 	out := make([]Message, 0, len(msgs))
-	// lastToolCallIDs[i] remembers the ids in order of the most recent
-	// assistant tool-call turn, for pairing orphaned tool results.
+	// lastToolCallIDs remembers the ids of the most recent assistant
+	// tool-call turn, for pairing orphaned tool results; resultsSinceLastCall
+	// counts how many tool results were appended since that turn.
 	var lastToolCallIDs []string
+	resultsSinceLastCall := 0
 	for _, m := range msgs {
 		fixed := m
 		if len(m.ToolCalls) > 0 {
 			fixed.ToolCalls = make([]ToolCall, len(m.ToolCalls))
 			copy(fixed.ToolCalls, m.ToolCalls)
 			lastToolCallIDs = nil
+			resultsSinceLastCall = 0
 			for i := range fixed.ToolCalls {
 				repairToolCallShape(&fixed.ToolCalls[i], syntheticID)
 				if fixed.ToolCalls[i].ID != "" {
@@ -446,17 +526,15 @@ func repairToolCallsForEndpoint(msgs []Message) []Message {
 				}
 			}
 		}
-		if m.Role == "tool" && strings.TrimSpace(m.ToolCallID) == "" {
-			// Backfill positionally: this tool result is the k-th result
-			// after the last assistant tool-call turn.
-			k := 0
-			for _, pm := range out {
-				if pm.Role == "tool" && pm.ToolCallID != "" {
-					k++
+		if m.Role == "tool" {
+			if strings.TrimSpace(m.ToolCallID) == "" {
+				// Backfill positionally: this tool result is the
+				// resultsSinceLastCall-th result after the last assistant
+				// tool-call turn.
+				if resultsSinceLastCall < len(lastToolCallIDs) {
+					fixed.ToolCallID = lastToolCallIDs[resultsSinceLastCall]
 				}
-			}
-			if k < len(lastToolCallIDs) {
-				fixed.ToolCallID = lastToolCallIDs[k]
+				resultsSinceLastCall++
 			}
 		}
 		out = append(out, fixed)

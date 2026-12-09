@@ -28,6 +28,42 @@ var (
 // of the askAI loop for the ContextLimit == 0 case.
 var lastRequestWasTruncated bool
 
+// ptnWrongToolCall matches text tool-call markup the model emitted as plain
+// content instead of structured tool_calls (qwen-flash style leaks).
+var ptnWrongToolCall = regexp.MustCompile(`(?ms)^.*(\<tool_call\>|\<invoke [^\>]*\>).*(\<\/tool_call\>|\<\/invoke\>)`)
+
+// sameMessages reports whether two message slices are equivalent enough that
+// a repair pass changing nothing would mean "nothing was repairable". It
+// compares the fields the reactive repair passes touch, so an id-normalizing
+// or argument-normalizing pass always counts as a change.
+func sameMessages(a, b []Message) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Role != b[i].Role ||
+			a[i].ToolCallID != b[i].ToolCallID ||
+			a[i].Name != b[i].Name ||
+			len(a[i].ToolCalls) != len(b[i].ToolCalls) {
+			return false
+		}
+		if s, ok := a[i].Content.(string); ok {
+			if sb, ok2 := b[i].Content.(string); !ok2 || s != sb {
+				return false
+			}
+		}
+		for j := range a[i].ToolCalls {
+			ta, tb := a[i].ToolCalls[j], b[i].ToolCalls[j]
+			if ta.ID != tb.ID || ta.Type != tb.Type ||
+				ta.Function.Name != tb.Function.Name ||
+				ta.Function.Arguments != tb.Function.Arguments {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // dropLeadingToolMsgs drops leading tool-result messages whose matching
 // assistant tool_call message was not preserved (e.g. it was summarised
 // away). Orphan tool messages make the API reject the whole payload.
@@ -149,16 +185,14 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 			finalizeTurn()
 			// Preserve whatever partial output the failed turn produced. An
 			// empty assistant message is legal but useless — skip it so the
-			// nudge lands right after the last real message.
-			if content != "" {
+			// nudge lands right after the last real message. Thinking rides
+			// along on the same message: dropping it here lost the reasoning
+			// from the history even though it was accumulated for the answer.
+			if content != "" || thinking != "" {
 				workingMsgs = append(workingMsgs, Message{
-					Role:    "assistant",
-					Content: content,
-				})
-			} else if thinking != "" {
-				workingMsgs = append(workingMsgs, Message{
-					Role:    "assistant",
-					Content: thinking,
+					Role:     "assistant",
+					Content:  content,
+					Thinking: thinking,
 				})
 			}
 			// Add a firm nudge telling it to execute step 1 immediately
@@ -172,13 +206,37 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 			// (wrapped) by streamOnce so the switch below can react to it
 			// without pattern-matching the server's error text.
 			errClass := ""
-			if errors.Is(err, errEndpointParse) {
+			switch {
+			case errors.Is(err, errContextExceeded):
+				errClass = "CONTEXT EXCEEDED"
+			case errors.Is(err, errOutputTruncated):
+				errClass = "OUTPUT TRUNCATED"
+			case errors.Is(err, errEndpointParse):
 				errClass = "ENDPOINT PARSE ERROR"
-			} else if errors.Is(err, errUnsupportedToolCall) {
+			case errors.Is(err, errUnsupportedToolCall):
 				errClass = "UNSUPPORTED TOOL CALL"
+			case strings.Contains(err.Error(), "AI HAS STUCK LOOP"):
+				errClass = "AI HAS STUCK LOOP"
+			case strings.Contains(err.Error(), "AI HAS BECOME MENTAL"):
+				errClass = "AI HAS BECOME MENTAL"
+			case strings.Contains(err.Error(), "AI STREAM STALLED"):
+				errClass = "AI STREAM STALLED"
+			case strings.Contains(err.Error(), "STREAM CUTOFF"):
+				errClass = "STREAM CUTOFF DETECTED"
+			case strings.Contains(err.Error(), "MALFORMED TOOL CALL"):
+				errClass = "MALFORMED TOOL CALL"
 			}
 			errMsg := err.Error()
 			needTrimCtx := (errors.Is(err, errContextExceeded) || errors.Is(err, errOutputTruncated))
+			// Arm the reactive overflow signal: the backend just proved the
+			// history does not fit. The immediate trim below consumes it
+			// (clears it), but the budget-exhausted and cancel paths return
+			// without trimming — leaving it set lets the check at the top of
+			// the loop (and the next user turn when ContextLimit == 0) trim
+			// before sending again instead of failing the same way twice.
+			if needTrimCtx {
+				lastRequestWasTruncated = true
+			}
 			fmt.Fprintf(os.Stderr, "\n> ⚠️  [DEBUG] Stream error: %s - Need trim context: %t\n", errMsg, needTrimCtx)
 			// needTrimCtx = needTrimCtx || (strings.Contains(errMsg, "exceed_context_size") || strings.Contains(errMsg, "exceeds the available context size"))
 			if ctx.Err() == nil || needTrimCtx {
@@ -194,13 +252,32 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 					}
 					trimRetries++
 					fmt.Fprintln(os.Stderr, "\n> 🔁 [System Nudge]: Stream stalled mid-generation due to context nearly full — reconnecting and resuming...")
-					// Remember the overflow so the check at the top of the loop
-					// compresses again on the next iteration (this is what
-					// lastRequestWasTruncated was declared for — it was never
-					// assigned, so that branch never ran).
-					lastRequestWasTruncated = true
+					// The overflow signal is spent: the trim below is the whole
+					// reaction for this failure. Do NOT leave it armed — the
+					// check at the top of the loop would then trim the history
+					// a SECOND time on the next iteration, cutting away the
+					// messages this retry needs.
+					lastRequestWasTruncated = false
 					_trimContext()
-					remindAiFunc("Your context size is nearly full causing instability. Carefull when reading large files or thinking for too long. Need more action. Continue.")
+					// Only the partial output that has NOT been collected yet
+					// is preserved before the nudge. remindAiFunc collects it
+					// itself, so collecting it here too would double it into
+					// the final answer, and appending the message separately
+					// would duplicate it in the history sent back to the
+					// endpoint (and re-appended again on the success path).
+					if content != "" || thinking != "" {
+						collectContentAndThink()
+						finalizeTurn()
+						workingMsgs = append(workingMsgs, Message{
+							Role:     "assistant",
+							Content:  content,
+							Thinking: thinking,
+						})
+					}
+					workingMsgs = append(workingMsgs, Message{
+						Role: "user",
+						Content: "Your context size is nearly full causing instability. Carefull when reading large files or thinking for too long. Need more action. Continue.",
+					})
 					continue
 				}
 				// All other recoverable error classes share the retry budget so
@@ -245,13 +322,35 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 					workingMsgs = sanitizeMessagesForEndpoint(workingMsgs, st)
 					if st.total() > 0 {
 						charsetLog("llama-endpoint", "history", st)
+						// Persist the repaired history immediately: the
+						// working copy is what gets resent, but the SAVED
+						// context still holds the poison. Without this the
+						// next turn (or a crash before the turn's end-of-turn
+						// save) reloads the poisoned file and the same 500
+						// comes back — the "context pollution" that survives
+						// restarts.
+						if err := saveHistoryOf(workingMsgs); err != nil {
+							fmt.Fprintf(os.Stderr, "⚠️  Could not persist repaired history: %v\n", err)
+						}
 						remindAiFunc("continue. If completed replied with string 'Task completed'")
 						continue
 					}
-					// Nothing in what WE hold was repairable — the poison is
-					// outside our copy of the history (or in a form we can't
-					// see). A blind nudge would just get rejected again; fail
-					// loudly instead of spinning.
+					// The value pass found nothing. Before giving up, try the
+					// STRUCTURAL repair: the two error classes overlap —
+					// llama-server reports unparseable stored arguments under
+					// both messages depending on version, and the shape repair
+					// replaces unparseable argument strings with "{}". Only
+					// when that also changes nothing is the poison outside our
+					// copy of the history; fail loudly instead of spinning.
+					repaired := repairToolCallsForEndpoint(workingMsgs)
+					if !sameMessages(repaired, workingMsgs) {
+						workingMsgs = repaired
+						if err := saveHistoryOf(workingMsgs); err != nil {
+							fmt.Fprintf(os.Stderr, "⚠️  Could not persist repaired history: %v\n", err)
+						}
+						remindAiFunc("continue. If completed replied with string 'Task completed'")
+						continue
+					}
 					fmt.Fprintf(os.Stderr, "\n> ❌ Endpoint rejected history but nothing in it was repairable — giving up on this turn.\n")
 					finalizeTurn()
 					return accumulatedContent.String() + content, accumulatedThinking.String() + thinking, workingMsgs, err
@@ -262,9 +361,35 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 					// them). The charset pass cannot fix a missing type tag,
 					// so normalize the structure instead, then resend.
 					fmt.Fprintln(os.Stderr, "\n> 🔁 [System Nudge]: Endpoint rejected tool-call structure in our history — repairing and resending...")
-					workingMsgs = repairToolCallsForEndpoint(workingMsgs)
-					remindAiFunc("continue. If completed replied with string 'Task completed'")
-					continue
+					repaired := repairToolCallsForEndpoint(workingMsgs)
+					if !sameMessages(repaired, workingMsgs) {
+						workingMsgs = repaired
+						// Persist immediately — same reason as the parse
+						// branch above: the saved file must not keep the
+						// poison for the next turn.
+						if err := saveHistoryOf(workingMsgs); err != nil {
+							fmt.Fprintf(os.Stderr, "⚠️  Could not persist repaired history: %v\n", err)
+						}
+						remindAiFunc("continue. If completed replied with string 'Task completed'")
+						continue
+					}
+					// Shape was already canonical — the rejection must then be
+					// a VALUE problem (unparseable argument JSON the shape
+					// repair already normalizes, or raw control bytes). Run
+					// the charset pass as the second chance before giving up.
+					st := newCharStats()
+					workingMsgs = sanitizeMessagesForEndpoint(workingMsgs, st)
+					if st.total() > 0 {
+						charsetLog("llama-endpoint", "history", st)
+						if err := saveHistoryOf(workingMsgs); err != nil {
+							fmt.Fprintf(os.Stderr, "⚠️  Could not persist repaired history: %v\n", err)
+						}
+						remindAiFunc("continue. If completed replied with string 'Task completed'")
+						continue
+					}
+					fmt.Fprintf(os.Stderr, "\n> ❌ Endpoint rejected tool-call structure but nothing was repairable — giving up on this turn.\n")
+					finalizeTurn()
+					return accumulatedContent.String() + content, accumulatedThinking.String() + thinking, workingMsgs, err
 				default:
 					fmt.Fprintf(os.Stderr, "\n> 🔁 [WARN] Does it match any of the case. errMsg: '%s'\n", errMsg)
 					finalizeTurn()
@@ -289,8 +414,14 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 		// Thinking loop
 		if !config.AutoNudgeDisabled && randomSentenceCount > config.MaxRepeatPattern {
 			fmt.Fprintf(os.Stderr, "\n> ⚡ [System Nudge]: Repeated one sentence %s. Forcing execution in 5 secs...\n", randomSentence)
+			// Reset every loop-tracking counter, not just this pair: the
+			// sentence loop and the stuck-loop counters are all still armed,
+			// so the next stream would trip them again and re-nudge for the
+			// same loop.
 			randomSentence = ""
 			randomSentenceCount = 0
+			repeatedPatternCount = 0
+			countSentencesWhenAILoop = 0
 			time.Sleep(5 * time.Second)
 			remindAiFunc("You repeat loop. GET OUT OF LOOP, TRYING SOMETHING ELSE.")
 			continue
@@ -304,8 +435,7 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 			continue
 		}
 		// Wrong tool call format, which not captured by xml tool call etc. qwen flash sometimes
-		ptn := regexp.MustCompile(`(?ms)^.*(\<tool_call\>|\<invoke [^\>]*\>).*(\<\/tool_call\>|\<\/invoke\>)`)
-		if ptn.MatchString(content) {
+		if ptnWrongToolCall.MatchString(content) {
 			fmt.Fprintln(os.Stderr, "\n> ⚡ [System Nudge]: Wrong tool_call. Forcing execution in 5 secs...")
 			time.Sleep(5 * time.Second)
 			remindAiFunc("You generated wrong tool_call format or func name, param. Carefull. Continue")
@@ -321,10 +451,14 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 		} else {
 			foundAndExecToolCall = false // reset it here
 		}
-		// Append the assistant's tool-call turn
+		// Append the assistant's tool-call turn. Thinking rides along: without
+		// it the reasoning of the tool-calling turn is replayed nowhere and the
+		// next request loses the model's own context for why it chose these
+		// calls (and contextSize under-counts the history it does keep).
 		workingMsgs = append(workingMsgs, Message{
 			Role:      "assistant",
 			Content:   content,
+			Thinking:  thinking,
 			ToolCalls: toolCalls,
 		})
 
@@ -619,7 +753,10 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 		}
 
 		line := strings.TrimSpace(scanner.Text())
-		if config.DebugLevel == "2" {
+		// Guard against a nil debugFile: the level can be raised to "2" after
+		// startup (when the open failed, or before the file existed), and a
+		// nil write here would panic the whole stream.
+		if config.DebugLevel == "2" && debugFile != nil {
 			debugFile.WriteString(line + "\n")
 			debugFile.Sync()
 		}
@@ -679,7 +816,14 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 					if strings.Contains(fullContent.String(), s) {
 						countSentencesWhenAILoop++
 						if !config.AutoNudgeDisabled && countSentencesWhenAILoop > 10 {
+							// Reset every loop counter here too: the caller only
+							// resets randomSentence/randomSentenceCount on its own
+							// nudge path, so a stuck sentence would keep re-triggering
+							// the error on every subsequent chunk and the turn would
+							// burn its whole retry budget on the same loop.
 							countSentencesWhenAILoop = 0
+							randomSentence = ""
+							randomSentenceCount = 0
 							return fullContent.String(), thinkingContent.String(), []ToolCall{}, fmt.Errorf("AI HAS STUCK LOOP")
 						}
 					}
@@ -700,11 +844,17 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 					}
 					if repeatedPatternCount > config.MaxRepeatPattern {
 						if !config.AutoNudgeDisabled {
+							randomSentence = ""
+							randomSentenceCount = 0
+							countSentencesWhenAILoop = 0
 							return fullContent.String(), thinkingContent.String(), []ToolCall{}, fmt.Errorf("AI HAS STUCK LOOP")
 						}
 					}
 					if randomSentenceCount > config.MaxRepeatPattern {
 						if !config.AutoNudgeDisabled {
+							randomSentence = ""
+							randomSentenceCount = 0
+							countSentencesWhenAILoop = 0
 							return fullContent.String(), thinkingContent.String(), []ToolCall{}, fmt.Errorf("AI HAS STUCK LOOP")
 						}
 					}
