@@ -102,7 +102,7 @@ func (lg *LoopGuard) check(toolName string, args map[string]interface{}) (blocke
 	}
 	if rec.count >= loopGuardThreshold {
 		msg := fmt.Sprintf(
-			"ERROR: You have called tool '%s' with these exact arguments %d times in a row, and it resulted in NO CHANGE each time. Your arguments are invalid for the current file/system state. You MUST change your parameters, try a different tool, or ask the user for clarification. Do not repeat the previous call.",
+			"ERROR - YOU HAVE CALLED TOOL '%s' WITH THESE EXACT ARGUMENTS %d TIMES IN A ROW, AND IT RESULTED IN NO CHANGE. GET OUT OF LOOP NOW!!! Your arguments are invalid for the current file/system state. You MUST change your parameters, try a different tool, or ask the user for clarification. DO NOT REPEAT THE PREVIOUS CALL.",
 			toolName, rec.count,
 		)
 		return true, mcp.NewToolResultError(msg), sig
@@ -198,7 +198,7 @@ func logNetworkCall(ctx context.Context, toolName string, args map[string]interf
 // in the tool column and the decision as its own field, so one grep on
 // "|NET|" lists every URL the agent tried and whether it was permitted:
 //
-//   <UTC-time>|<model>|<session-id>|NET|<allowed|denied|would-deny>|<target>|<reason>
+//	<UTC-time>|<model>|<session-id>|NET|<allowed|denied|would-deny>|<target>|<reason>
 //
 // "would-deny" is the report-only mode: no ALLOWED_URL_PTN is configured, so the
 // firewall records the decision it would have made without breaking existing
