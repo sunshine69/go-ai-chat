@@ -107,7 +107,10 @@ func registerPlaywrightTools(s *server.MCPServer, pw *PlaywrightProxy) error {
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
-			return mcp.NewToolResultText(result), nil
+			// browser_snapshot / page content can be very large (full pages,
+			// big screenshots-as-text); offload oversized results to a temp file
+			// instead of flooding the caller's context.
+			return maybeOffload(result, "Use text_grep/text_lines on the saved file to extract what you need.")
 		})
 	}
 

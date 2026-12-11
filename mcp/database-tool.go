@@ -317,6 +317,10 @@ func registerPostgresTools(s *server.MCPServer, pg *PostgresManager) {
 // Helpers
 // =============================================================================
 
+// maxQueryRows bounds how many rows postgres_query pulls into memory and into
+// a tool result. A wide table scan would otherwise blow up both.
+const maxQueryRows = 1000
+
 // rowsToJSON converts sql.Rows into a pretty-printed JSON array of objects.
 func rowsToJSON(rows *sql.Rows) (string, error) {
 	cols, err := rows.Columns()
@@ -325,8 +329,13 @@ func rowsToJSON(rows *sql.Rows) (string, error) {
 	}
 
 	var results []map[string]any
+	truncated := false
 
 	for rows.Next() {
+		if len(results) >= maxQueryRows {
+			truncated = true
+			break
+		}
 		vals := make([]any, len(cols))
 		ptrs := make([]any, len(cols))
 		for i := range vals {
@@ -354,7 +363,11 @@ func rowsToJSON(rows *sql.Rows) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("JSON marshal error: %w", err)
 	}
-	return fmt.Sprintf("%d row(s)\n%s", len(results), string(out)), nil
+	header := fmt.Sprintf("%d row(s)", len(results))
+	if truncated {
+		header = fmt.Sprintf("%d row(s) — truncated at %d row(s); add a LIMIT/filter to narrow the query", len(results), maxQueryRows)
+	}
+	return fmt.Sprintf("%s\n%s", header, string(out)), nil
 }
 
 // redactPassword masks the password in a DSN for safe logging/display.

@@ -219,7 +219,7 @@ func (t *GmailToolManager) handleReadMessage(ctx context.Context, req mcp.CallTo
 			fmt.Fprintf(&sb, "  - filename=%q attachment_id=%s size=%d bytes\n", a.filename, a.attachmentID, a.size)
 		}
 	}
-	return mcp.NewToolResultText(sb.String()), nil
+	return maybeOffload(sb.String(), "Use text_section/text_grep on the saved file to find a specific part of the email.")
 }
 
 func (t *GmailToolManager) handleDownloadAttachment(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {

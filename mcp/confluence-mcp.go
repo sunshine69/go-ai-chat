@@ -147,11 +147,13 @@ func (c *ConfluenceAPI) doRequest(req *http.Request) ([]byte, error) {
 	log.Printf("[Confluence] <- %d %s", resp.StatusCode, req.URL.String())
 
 	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		return nil, fmt.Errorf("Confluence API error %d: %s", resp.StatusCode, string(body))
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	// Cap the response: Confluence storage bodies can be large; 16MB is far
+	// above any real page and bounds memory on a pathological response.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return nil, err
 	}
@@ -329,7 +331,7 @@ func handleConfluenceReadPage(ctx context.Context, req mcp.CallToolRequest) (*mc
 	text := convertToText(page.Body)
 	sb.WriteString(text)
 
-	return mcp.NewToolResultText(sb.String()), nil
+	return maybeOffload(sb.String(), "Use text_section/text_grep on the saved file to find a specific part of the page.")
 }
 
 func handleConfluenceGetSpaces(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {

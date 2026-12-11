@@ -51,7 +51,9 @@ func (o *OctopusManager) octopusGet(path string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	// Cap the response: the Octopus API can return very large deployment/task
+	// payloads; 16MB is far above any real response and bounds memory.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return nil, err
 	}
@@ -237,7 +239,7 @@ func (o *OctopusManager) handleServerStats(_ context.Context, _ mcp.CallToolRequ
 	}
 
 	pretty, _ := json.MarshalIndent(status, "", "  ")
-	return mcp.NewToolResultText(string(pretty)), nil
+	return maybeOffload(string(pretty), "")
 }
 
 // ── octo_list_deployments ────────────────────────────────────────────────────
@@ -311,7 +313,7 @@ func (o *OctopusManager) handleGetRelease(_ context.Context, req mcp.CallToolReq
 		return mcp.NewToolResultError("failed to parse release response"), nil
 	}
 	pretty, _ := json.MarshalIndent(raw, "", "  ")
-	return mcp.NewToolResultText(string(pretty)), nil
+	return maybeOffload(string(pretty), "")
 }
 
 // ── Registration ─────────────────────────────────────────────────────────────

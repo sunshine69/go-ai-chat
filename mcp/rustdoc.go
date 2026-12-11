@@ -241,7 +241,9 @@ func fetchHTML(ctx context.Context, pageURL string) (*goquery.Document, error) {
 		return nil, fmt.Errorf("unexpected status %d fetching %s: %s", resp.StatusCode, pageURL, string(body))
 	}
 
-	doc, err := goquery.NewDocumentFromReader(resp.Body)
+	// docs.rs pages can be multi-MB; cap the raw HTML so a pathological page
+	// can't blow up memory. 64MB is far above any real docs.rs page.
+	doc, err := goquery.NewDocumentFromReader(io.LimitReader(resp.Body, 64<<20))
 	if err != nil {
 		return nil, fmt.Errorf("parse HTML from %s: %w", pageURL, err)
 	}

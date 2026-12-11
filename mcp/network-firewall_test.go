@@ -93,6 +93,11 @@ func TestInternalAndMetadataDeniedRegardlessOfAllowlist(t *testing.T) {
 
 	enforceWith(`^https?://`) // matches every http(s) URL: only the belt can deny
 
+	// NOTE: RFC1918 literals (10.x, 192.168.x, 172.16-31.x) are deliberately
+	// NOT denied here — since the allowlist-philosophy change in
+	// network-firewall.go they are treated like any other host (block them via
+	// BLOCKED_URL_PTN if wanted). With ResolveURLHosts=false they resolve
+	// through the normal allowlist path, not this always-denied belt.
 	var denied = []string{
 		"http://169.254.169.254/latest/meta-data/iam/security-credentials/",
 		"http://[169.254.169.254]/latest/meta-data/",
@@ -103,9 +108,6 @@ func TestInternalAndMetadataDeniedRegardlessOfAllowlist(t *testing.T) {
 		"http://0:0:0:0:0:0:0:1/x",
 		"http://2130746305/x",
 		"http://intranet.corp/x",
-		"http://10.0.0.5/x",
-		"http://192.168.1.1/x",
-		"http://172.16.0.1/x",
 		"http://100.64.0.1/x",
 		"http://app.internal/x",
 		"http://svc.local/x",

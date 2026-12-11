@@ -686,7 +686,9 @@ func fetchSearchPage(ctx context.Context, pageURL string) (*goquery.Document, er
 		return nil, fmt.Errorf("unexpected status %d fetching %s: %s", resp.StatusCode, pageURL, string(body))
 	}
 
-	doc, err := goquery.NewDocumentFromReader(resp.Body)
+	// pkg.go.dev pages can be large; cap the raw HTML so a pathological page
+	// can't blow up memory.
+	doc, err := goquery.NewDocumentFromReader(io.LimitReader(resp.Body, 64<<20))
 	if err != nil {
 		return nil, fmt.Errorf("parse search HTML from %s: %w", pageURL, err)
 	}
