@@ -24,6 +24,13 @@ var (
 	errOutputTruncated = errors.New("OUTPUT TRUNCATED")      // backend ran out of context mid-generation
 )
 
+// errMalformedToolCall builds the "MALFORMED TOOL CALL" error with a concrete
+// reason appended, so the askAI nudge can tell the model exactly which call
+// failed and why instead of a generic warning.
+func errMalformedToolCall(reason string) error {
+	return fmt.Errorf("MALFORMED TOOL CALL: %s", reason)
+}
+
 // lastRequestWasTruncated feeds the proactive reactive-trim check at the top
 // of the askAI loop for the ContextLimit == 0 case.
 var lastRequestWasTruncated bool
@@ -50,34 +57,97 @@ func dropLeadingToolMsgs(msgs []Message) []Message {
 // not print the same orphan warning once per dropped unit.
 var trimQuietOrphanWarnings bool
 
+// noCompressionSentinel is the legacy MAX_TOKENS value that means
+// "compression off". It predates the sentinel check in saveConfig (which
+// simply skipped persisting it); it is now honoured as an explicit budget of
+// 0 so /maxtoken 999999 keeps working as the documented "never trim" setting.
+const noCompressionSentinel = 999999
+
+// trimBudget returns the compression budget for a config: the largest
+// estimated context size that may sit in the working history before the next
+// request compresses. MaxTokens (the /maxtoken setting) governs the budget —
+// a ContextLimit, when configured, only tightens it. 0 means "no budget".
+//
+// trimTarget uses the same rule for where trimContext compresses TO, so the
+// trim decision and the trim target never disagree (before this split the
+// trigger was MaxTokens/2 while the target was ContextLimit/2 or an arbitrary
+// 60% fallback).
+func trimBudget(config Config) int {
+	budget := config.MaxTokens
+	if budget == noCompressionSentinel {
+		// 999999 is the sentinel for "compression off": the user asked for
+		// no trimming, so a configured ContextLimit is the only budget.
+		if config.ContextLimit > 0 {
+			return config.ContextLimit
+		}
+		return 0
+	}
+	if budget > 0 && config.ContextLimit > 0 && config.ContextLimit < budget {
+		budget = config.ContextLimit
+	}
+	return budget
+}
+
+func trimTarget(config Config) int {
+	if b := trimBudget(config); b > 0 {
+		return b
+	}
+	return config.ContextLimit // may be 0 → trimContext's 60% fallback
+}
+
 // shouldTrim decides whether the context is compressed before the next
 // request. The check runs at the top of every turn — after the previous turn
 // appended its assistant reply and tool results — so growth is caught as soon
 // as it crosses the limit.
 //
-//   - ContextLimit == 0 → compression is off; only the reactive overflow path
-//     (lastRequestWasTruncated) can trigger a trim.
-//   - Over the limit → always trim.
-//   - foundAndExecToolCall relaxes the threshold to CtxOverSizeAllowed so the
-//     model keeps full tool results during a tool burst, but only while that
-//     budget is unspent: past the ceiling the normal limit applies again. The
-//     old code only trimmed at the burst ceiling, so any turn with a successful
-//     tool call suppressed compression all the way up to 2× CONTEXT_LIMIT.
+//   - MaxTokens set → compression triggers when the context reaches 50% of
+//     the trim budget (MaxTokens, tightened by ContextLimit when set). The
+//     budget value itself is where trimContext compresses TO, so one
+//     compression lands the history under the /maxtoken setting.
+//   - MaxTokens not set → below the 20000-token floor nothing is trimmed.
+//   - foundAndExecToolCall relaxes the threshold to the burst ceiling
+//     (CtxOverSizeAllowed = 2× the budget) so the model keeps full tool
+//     results during a tool burst, but only while that budget is unspent:
+//     past the ceiling the normal budget applies again.
 func shouldTrim(config Config, estTokens int, foundAndExecToolCall, truncated bool) bool {
-	if config.ContextLimit <= 0 {
+	// MaxTokens is the max-token setting: it defines the compression budget.
+	// Without it the floor below applies.
+	if budget := trimBudget(config); budget > 0 {
+		// The normal trigger is 50% of the budget; the budget value itself is
+		// the compression target (trimTarget).
+		threshold := budget / 2
+		ceiling := threshold
+		if foundAndExecToolCall && config.CtxOverSizeAllowed > ceiling {
+			ceiling = config.CtxOverSizeAllowed
+		}
+		// A cut-off generation means the backend ran out of room: the burst
+		// allowance does not apply to a request the backend already rejected.
+		if truncated {
+			return estTokens >= threshold
+		}
+		return estTokens >= ceiling
+	}
+	// No max-token setting: leave small contexts alone entirely.
+	if estTokens < defaultCompressFloorTokens {
 		return false
 	}
-	ceiling := config.ContextLimit
-	if foundAndExecToolCall && config.CtxOverSizeAllowed > ceiling {
-		ceiling = config.CtxOverSizeAllowed
+	// A configured context limit still trims the usual way.
+	if config.ContextLimit > 0 {
+		ceiling := config.ContextLimit
+		if foundAndExecToolCall && config.CtxOverSizeAllowed > ceiling {
+			ceiling = config.CtxOverSizeAllowed
+		}
+		// A cut-off generation means the backend ran out of room. That
+		// overrides the tool-burst allowance — but only when the estimate
+		// corroborates it, so a plain max_tokens cutoff on a small context
+		// is not trimmed.
+		if truncated {
+			return estTokens >= config.ContextLimit
+		}
+		return estTokens >= ceiling
 	}
-	// A cut-off generation means the backend ran out of room. That overrides
-	// the tool-burst allowance — but only when the estimate corroborates it,
-	// so a plain max_tokens cutoff on a small context is not trimmed.
-	if truncated {
-		return estTokens >= config.ContextLimit
-	}
-	return estTokens >= ceiling
+	// Nothing configured and above the floor: trim to keep the request sane.
+	return true
 }
 
 // askAI — streams the response; if MCP is active, injects tools and handles
@@ -101,7 +171,7 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 	// We also detect and handle various failure modes (stall, cutoff, thinking loops) and nudge the model to continue or change its approach by crafting a user message that tells it to continue or change its thinking.
 	for {
 		var _trimContext = func() {
-			fmt.Fprintf(os.Stderr, "📊 Context size: ~%d tokens (limit: %d). Start triming context ... ", estimateTokens(workingMsgs), config.ContextLimit)
+			fmt.Fprintf(os.Stderr, "📊 Context size: ~%d tokens (budget: %d, trigger at 50%%). Start triming context ... ", estimateTokens(workingMsgs), trimBudget(config))
 			workingMsgs = trimContext(ctx, config, workingMsgs)
 			fmt.Fprintln(os.Stderr, "done")
 		}
@@ -178,6 +248,18 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 				errClass = "UNSUPPORTED TOOL CALL"
 			}
 			errMsg := err.Error()
+			// "Stream stalled mid-generation" covers transport-level deaths
+			// (sudden EOF, connection reset) in addition to the watchdog's
+			// errStreamStalled: bytes simply stopped arriving. It shares the
+			// nudge-and-continue recovery of the stall class so a flaky
+			// connection retries instead of terminating the turn.
+			isTransportDeath := strings.Contains(errMsg, "AI STREAM STALLED") ||
+				strings.Contains(errMsg, "unexpected EOF") ||
+				strings.Contains(errMsg, "connection reset by peer") ||
+				strings.Contains(errMsg, "broken pipe")
+			if isTransportDeath {
+				errClass = "AI STREAM STALLED"
+			}
 			needTrimCtx := (errors.Is(err, errContextExceeded) || errors.Is(err, errOutputTruncated))
 			fmt.Fprintf(os.Stderr, "\n> ⚠️  [DEBUG] Stream error: %s - Need trim context: %t\n", errMsg, needTrimCtx)
 			// needTrimCtx = needTrimCtx || (strings.Contains(errMsg, "exceed_context_size") || strings.Contains(errMsg, "exceeds the available context size"))
@@ -214,12 +296,17 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 				retryBudget--
 				switch errClass {
 				case "MALFORMED TOOL CALL":
-					remindAiFunc("MALFORMED TOOL CALL. Carefull. Continue")
+					// Carry the streamOnce diagnostic (which call failed and
+					// why) into the nudge so the model can fix the exact
+					// mistake instead of guessing from a generic warning.
+					remindAiFunc(fmt.Sprintf("MALFORMED TOOL CALL: %s. Carefull — re-emit the tool call correctly with a valid function name and valid JSON arguments. Continue", strings.TrimPrefix(errMsg, "MALFORMED TOOL CALL")))
 					continue
 				case "STREAM CUTOFF DETECTED", "AI HAS BECOME MENTAL":
 					remindAiFunc("continue. If completed replied with string 'Task completed'")
 					continue
 				case "AI STREAM STALLED":
+					// (reached via errStreamStalled; transport deaths above take
+					// the trim path, which also nudges and continues)
 					// Mid-generation hang (no bytes for stallTimeout) — the connection
 					// has already been force-closed by streamOnce's watchdog. Nudge the
 					// model to resume from where it left off rather than restart.
@@ -243,7 +330,15 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 					fmt.Fprintln(os.Stderr, "\n> 🔁 [System Nudge]: Endpoint rejected tool-call arguments in our history — sanitizing and resending...")
 					st := newCharStats()
 					workingMsgs = sanitizeMessagesForEndpoint(workingMsgs, st)
-					if st.total() > 0 {
+					// The charset pass only rewrites string VALUES. An empty
+					// tool_call_id or missing type tag in a stored tool call
+					// is a structural problem the same strict parser also
+					// rejects — run the shape repair too, and treat EITHER
+					// pass making a change as a successful repair round.
+					preRepair := fmt.Sprintf("%v", workingMsgs)
+					workingMsgs = repairToolCallsForEndpoint(workingMsgs)
+					structuralChanged := fmt.Sprintf("%v", workingMsgs) != preRepair
+					if st.total() > 0 || structuralChanged {
 						charsetLog("llama-endpoint", "history", st)
 						remindAiFunc("continue. If completed replied with string 'Task completed'")
 						continue
@@ -801,6 +896,24 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 		// 3. Unpack standard JSON Tool call deltas safely
 		for _, tcDelta := range delta.ToolCalls {
 			key := tcDelta.Index
+			// Some backends (notably llama-server with certain chat templates)
+			// stream EVERY tool call with index 0. Accumulating purely by index
+			// then glues parallel calls together: names concatenate
+			// ("readwrite"), arguments interleave into invalid JSON, and the
+			// second call's id overwrites the first's. Detect the boundary by
+			// a non-empty id (or a name arriving on an already-named slot) and
+			// start a fresh accumulator for it instead.
+			if existing, ok := toolCallAccum[key]; ok &&
+				(tcDelta.ID != "" || (tcDelta.Function.Name != "" && existing.Function.Name != "")) {
+				// Same id (or a name continuation of an already-named slot
+				// with no id on this delta) keeps accumulating; anything else
+				// is a NEW call the backend squeezed onto the same index.
+				sameCall := tcDelta.ID == existing.ID ||
+					(tcDelta.ID == "" && tcDelta.Function.Name != "" && existing.Function.Name != "")
+				if !sameCall {
+					key = key + nextFreeToolCallKey(toolCallAccum)
+				}
+			}
 			if _, exists := toolCallAccum[key]; !exists {
 				toolCallAccum[key] = &ToolCall{Index: key}
 			}
@@ -853,10 +966,12 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 	// Collect accumulated tool calls safely using a range loop over the map
 	var toolCalls []ToolCall
 	var errDetectMalformToolCall error = nil
+	var malformedReasons []string
 	for _, tc := range toolCallAccum {
 		if tc == nil || tc.Type != "function" || strings.TrimSpace(tc.Function.Name) == "" {
 			log.Printf("⚠️ Invalid - Type %s - Funcname %s\n ", tc.Type, tc.Function.Name)
 			errDetectMalformToolCall = fmt.Errorf("MALFORMED TOOL CALL")
+			malformedReasons = append(malformedReasons, fmt.Sprintf("call with empty function name or type %q", tc.Type))
 			continue
 		}
 
@@ -864,6 +979,7 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 		if args == "" {
 			fmt.Fprintf(os.Stderr, "\n> ⚠️ Ignoring incomplete tool call (missing args): %s\n", tc.Function.Name)
 			errDetectMalformToolCall = fmt.Errorf("MALFORMED TOOL CALL")
+			malformedReasons = append(malformedReasons, fmt.Sprintf("%s: missing arguments", tc.Function.Name))
 			continue
 		}
 
@@ -872,6 +988,7 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 		if err := json.Unmarshal([]byte(args), &tmp); err != nil {
 			fmt.Fprintf(os.Stderr, "\n> ⚠️ Ignoring malformed tool call %s: %v\n", tc.Function.Name, err)
 			errDetectMalformToolCall = fmt.Errorf("MALFORMED TOOL CALL")
+			malformedReasons = append(malformedReasons, fmt.Sprintf("%s: arguments are not valid JSON (%v)", tc.Function.Name, err))
 			continue
 		}
 
@@ -897,7 +1014,10 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 		return fullContent.String(), thinkingContent.String(), toolCalls, fmt.Errorf("STREAM CUTOFF DETECTED")
 	}
 	if errDetectMalformToolCall != nil && len(toolCalls) == 0 {
-		return fullContent.String(), thinkingContent.String(), toolCalls, errDetectMalformToolCall
+		// Carry the concrete reasons in the error text so the askAI nudge can
+		// tell the model exactly what to fix instead of a generic warning.
+		return fullContent.String(), thinkingContent.String(), toolCalls,
+			errMalformedToolCall(strings.Join(malformedReasons, "; "))
 	}
 	// The server cut the output short (context nearly full): report it as a
 	// distinct error so askAI trims the context and retries, instead of
@@ -907,6 +1027,20 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 		return fullContent.String(), thinkingContent.String(), toolCalls, errOutputTruncated
 	}
 	return fullContent.String(), thinkingContent.String(), toolCalls, nil
+}
+
+// nextFreeToolCallKey returns an offset that makes tcDelta's accumulator key
+// unique. Base keys are the backend's tool-call index (usually 0,1,2…) and
+// the text-fallback parser uses 100+i, so the search starts above that range
+// and grows until no accumulator holds the key.
+func nextFreeToolCallKey(accum map[int]*ToolCall) int {
+	key := 1000
+	for {
+		if _, taken := accum[key]; !taken {
+			return key
+		}
+		key++
+	}
 }
 
 // This func will handle and automate some actions when llama-server return messages

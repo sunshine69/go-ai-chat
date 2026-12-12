@@ -303,9 +303,9 @@ func handleNonInteractive(config *Config) (runmode string) {
 				Content:  ans,
 				Thinking: thinking,
 			})
-			if config.ContextLimit > 0 && shouldTrim(*config, contextSize(history), false, false) {
-				fmt.Fprintf(os.Stderr, "📊 History ~%d tokens over limit %d — compressing…\n",
-					contextSize(history), config.ContextLimit)
+			if shouldTrim(*config, contextSize(history), false, false) {
+				fmt.Fprintf(os.Stderr, "📊 History ~%d tokens over budget %d — compressing…\n",
+					contextSize(history), trimBudget(*config))
 				history = trimContext(ctx, *config, history)
 			}
 
@@ -456,9 +456,9 @@ func runREPLWithShell(history *[]Message, shell *readline.Shell, histFile string
 		// End-of-turn compression: askAI trims only its own working copy, so the
 		// final answer it just appended can push the persisted history past the
 		// limit and it would be saved oversized. Check after every turn.
-		if config.ContextLimit > 0 && shouldTrim(*config, contextSize(*history), false, false) {
-			fmt.Fprintf(os.Stderr, "📊 History ~%d tokens over limit %d — compressing…\n",
-				contextSize(*history), config.ContextLimit)
+		if shouldTrim(*config, contextSize(*history), false, false) {
+			fmt.Fprintf(os.Stderr, "📊 History ~%d tokens over budget %d — compressing…\n",
+				contextSize(*history), trimBudget(*config))
 			*history = trimContext(ctx, *config, *history)
 		}
 
@@ -1520,7 +1520,12 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 		} else {
 			config.MaxTokens = maxtok
 			os.Setenv("MAX_TOKENS", arg)
-			fmt.Fprintf(os.Stderr, "Maxtokens set to: %d\n", config.MaxTokens)
+			// MaxTokens governs the compression budget, so the tool-burst
+			// ceiling (2× by default) must be re-derived — otherwise a
+			// MaxTokens-only config keeps the stale/zero allowance and the
+			// burst never applies.
+			config.CtxOverSizeAllowed = deriveCtxOverSize(*config, ctxOversizeFactor())
+			fmt.Fprintf(os.Stderr, "Maxtokens set to: %d (burst ceiling: %d)\n", config.MaxTokens, config.CtxOverSizeAllowed)
 			if !nonInteractive {
 				saveConfig()
 			}
@@ -1672,9 +1677,9 @@ func runREPLFallback(history *[]Message) {
 			Content:  ans,
 			Thinking: thinking,
 		})
-		if config.ContextLimit > 0 && shouldTrim(*config, contextSize(*history), false, false) {
-			fmt.Fprintf(os.Stderr, "📊 History ~%d tokens over limit %d — compressing…\n",
-				contextSize(*history), config.ContextLimit)
+		if shouldTrim(*config, contextSize(*history), false, false) {
+			fmt.Fprintf(os.Stderr, "📊 History ~%d tokens over budget %d — compressing…\n",
+				contextSize(*history), trimBudget(*config))
 			*history = trimContext(ctx, *config, *history)
 		}
 	}

@@ -86,6 +86,9 @@ func estimateTokens(msgs []Message) int {
 }
 
 const (
+	// defaultCompressFloorTokens: with no max-token setting configured, a
+	// context estimated below this size is never auto-compressed.
+	defaultCompressFloorTokens = 20000
 	// keepHead: first N non-system messages preserved verbatim — the original
 	// user request, so the task itself is never summarised away.
 	keepHead = 1
@@ -98,6 +101,11 @@ const (
 	// keepTailMinUsers: how many user questions the tail must hold once the
 	// base tail turned out to be question-free tool chatter.
 	keepTailMinUsers = 3
+	// safePairs: the newest N user/assistant pairs are NEVER compressed,
+	// dropped or truncated by any path in trimContext. The compression
+	// boundary is max(computeTailStart, safePairStart) and every drop loop
+	// and truncateToTarget call honours it.
+	safePairs = 5
 )
 
 // computeTailStart returns the index into rest (the non-system messages) where
@@ -167,9 +175,12 @@ func computeTailStart(rest []Message) int {
 func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 	system, rest := splitSystemHead(msgs)
 
-	// Target size to reach. If no explicit limit is configured (reactive
-	// trim after a truncation), aim for ~60% of the current size.
-	target := cfg.ContextLimit / 2
+	// Target size to reach — the same budget shouldTrim decided on:
+	// MaxTokens (tightened by ContextLimit when set), so the compressed
+	// context lands at most AT the /maxtoken setting. If no budget is
+	// configured (reactive trim after a truncation), aim for ~60% of the
+	// current size.
+	target := trimTarget(cfg)
 	if target <= 0 {
 		target = contextSize(msgs) * 3 / 5
 	}
@@ -192,15 +203,25 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 	}
 	rest = restWork
 
+	// Safe zone: the newest safePairs user/assistant pairs. Every compression
+	// path below stops at this boundary — the drop loops, the oldest-tail
+	// fallback and the truncation floor — so the live exchange is never
+	// summarised, dropped or cut. The boundary counts only REAL questions:
+	// auto-generated nudge/continue user messages (see the nudge code in
+	// askAI) do not anchor a pair, otherwise a single real question followed
+	// by a long tool burst would look like "several pairs" and the burst
+	// would be immune to compression.
+	protectFrom := len(system) + safePairStart(rest)
 	dropOldest := func() []Message {
 		// Nothing left to compress — drop the OLDEST non-system messages
-		// to make room. Never the newest one: that is the user's current
-		// request and dropping it loses the task itself. (Pins were lifted
-		// out above, so every remaining message is droppable.)
+		// to make room. Never into the safe zone: that is where the user's
+		// current questions live and dropping them loses the task itself.
+		// (Pins were lifted out above, so every remaining message outside
+		// the safe zone is droppable.)
 		trimmed := concat(system, rest)
 		quiet := trimQuietOrphanWarnings
 		trimQuietOrphanWarnings = true
-		for contextSize(trimmed) > target && len(trimmed) > len(system)+1 {
+		for contextSize(trimmed) > target && len(trimmed) > protectFrom {
 			next := dropOldestUnit(trimmed, len(system))
 			if len(next) == len(trimmed) {
 				break // no progress — stop rather than spin
@@ -208,25 +229,38 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 			trimmed = next
 		}
 		trimQuietOrphanWarnings = quiet
-		return truncateToTarget(trimmed, target)
+		return truncateToTarget(trimmed, target, protectFrom)
 	}
 
 	// Question-anchored tail boundary: computed up front so even the
 	// "not enough messages to compress" fallback protects the preserved tail
 	// from the oldest-drop loop.
 	tailStart := computeTailStart(rest)
+	// The safe zone is preserved verbatim, so the summarisable middle always
+	// ends right before it — the preserved tail is never the safe zone
+	// itself, which keeps the "tail holds user questions" invariant true.
+	middleEnd := protectFrom - len(system)
+	if tailStart > middleEnd {
+		tailStart = middleEnd
+	}
 
-	if len(rest) <= keepHead+keepTail {
+	// The safe zone (newest safePairs real user questions) is untouchable.
+	// When the safe zone alone fills the whole history there is nothing to
+	// compress — the zone wins over the target and we just cannot shrink.
+	if protectFrom >= len(msgs) {
+		fmt.Fprintln(os.Stderr, "⚠️  Protected tail alone exceeds the target — leaving it untouched")
+		return concat(system, rest)
+	}
+	if len(rest) <= keepHead+keepTail || middleEnd <= keepHead+1 {
 		fmt.Fprintln(os.Stderr, "not enough messages to compress — dropping oldest messages to make room")
-		// Drop oldest non-system messages, but never the question-anchored
-		// tail: dropping a preserved user question is the "lost latest
-		// context" bug. Pinned messages survive the drop (skipped, and the
-		// loop stops when the remainder is all pinned).
-		trimStart := tailStart
-		trimmed := concat(system, rest[:trimStart])
+		// Drop oldest non-system messages, but never into the safe zone:
+		// dropping a preserved user question is the "lost latest context"
+		// bug. Pinned messages survive the drop (skipped, and the loop stops
+		// when the remainder is all pinned).
+		trimmed := concat(system, rest)
 		quiet := trimQuietOrphanWarnings
 		trimQuietOrphanWarnings = true
-		for contextSize(trimmed) > target && trimStart > len(system)+keepHead {
+		for contextSize(trimmed) > target && len(trimmed) > protectFrom {
 			next := dropOldestUnit(trimmed, len(system))
 			if len(next) == len(trimmed) {
 				break // no progress — stop rather than spin
@@ -234,7 +268,7 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 			trimmed = next
 		}
 		trimQuietOrphanWarnings = quiet
-		return truncateToTarget(trimmed, target)
+		return truncateToTarget(trimmed, target, protectFrom)
 	}
 
 	head := rest[:keepHead]
@@ -269,18 +303,28 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 	trimmed := concat(system, head, []Message{summaryMsg}, tail)
 
 	// Progressive fallback: if still over target, drop from the OLDER end of
-	// the tail — never system, head, or the last 2 messages. Drop in whole
-	// units so an assistant tool_call message is never separated from its tool
-	// results (the old `tail[2:]` could slice a pair in half → API rejection).
+	// the tail — never system, head, or the safe zone. Drop in whole units so
+	// an assistant tool_call message is never separated from its tool results
+	// (the old `tail[2:]` could slice a pair in half → API rejection).
 	// The drop stops at a user-message boundary when one is reachable, so the
 	// preserved tail never loses its user questions — those are exactly what
 	// the live request continues, and losing them is the "lost latest
 	// context" bug. truncateToTarget then truncates oversized messages
 	// (oldest first) instead of dropping them.
+	// The tail shrinks toward the safe-zone boundary — never past it: the
+	// newest safePairs user/assistant pairs are untouchable. trimFloor is
+	// expressed in TAIL-local units (tail = rest[tailStart:], so
+	// safePairStart(rest)-tailStart is how many of its oldest messages the
+	// tail must keep); comparing against the rest-coordinate boundary instead
+	// would compare message counts across two different slices.
+	trimFloor := safePairStart(rest) - tailStart
+	if trimFloor < 0 {
+		trimFloor = 0
+	}
 	quiet := trimQuietOrphanWarnings
 	trimQuietOrphanWarnings = true
-	for contextSize(trimmed) > target && len(tail) > 2 {
-		next := dropOldestFromTail(tail, 2)
+	for contextSize(trimmed) > target && len(tail) > trimFloor {
+		next := dropOldestFromTail(tail, trimFloor)
 		if len(next) == len(tail) || next[0].Role != "user" {
 			break // shrinking further would cut below a user-question boundary
 		}
@@ -292,10 +336,26 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 	fmt.Fprintf(os.Stderr, "✅ Context trimmed to ~%d tokens (target <%d)\n",
 		contextSize(trimmed), target)
 	// Floor: dropping messages cannot reach the target (e.g. one huge tool
-	// result). Cut oversized messages rather than drop them — but the
-	// question-anchored tail is protected from the cut as well (see
-	// truncateToTarget's protectedFrom index).
-	protectedFrom := len(trimmed) - len(tail)
+	// result). Cut oversized messages rather than drop them — but the safe
+	// zone is protected from the cut as well (see truncateToTarget's
+	// protectedFrom index). The boundary must be expressed in TRIMMED
+	// coordinates: trimmed = system + head + summary + tail. `tail` is
+	// rest[restStart:] (restStart = len(rest)-len(tail) after the shrink
+	// loop), and the safe zone begins at safePairStart(rest) in rest
+	// coordinates, so its position inside `trimmed` is
+	// len(system)+len(head)+1 + (safePairStart(rest)-restStart), clamped to
+	// the summary boundary when the zone starts before the tail (the whole
+	// tail is then safe). The old len(trimmed)-len(rest)+tailStart mixed
+	// rest-coordinates in and landed PAST the end of `trimmed`, where
+	// truncateToTarget clamps the boundary away and nothing is protected —
+	// that is how the safe zone got cut.
+	restStart := len(rest) - len(tail)
+	protectedFrom := len(system) + len(head) + 1 + safePairStart(rest) - restStart
+	if protectedFrom < len(system)+len(head)+1 {
+		// Safe zone begins at or before the tail: the summary and the whole
+		// tail are inside it — protect from the summary onward.
+		protectedFrom = len(system) + len(head) + 1
+	}
 	return restorePinnedUnits(truncateToTarget(trimmed, target, protectedFrom), pins, pinIdx, restOrigin)
 }
 
@@ -305,8 +365,9 @@ func tryAISummary(ctx context.Context, cfg Config, msgs []Message) string {
 	const aiPrefix = "[Conversation summary — AI compressed]\n"
 	const manualPrefix = "[Conversation summary — auto compressed]\n"
 
-	if cfg.SummaryModel == "" && cfg.ContextLimit == 0 {
-		// Summarisation disabled entirely — go straight to manual.
+	if cfg.SummaryModel == "" && trimBudget(cfg) == 0 {
+		// Summarisation disabled entirely (no max-token budget, no context
+		// limit) — go straight to manual.
 		return manualPrefix + buildStructuredSummary(msgs)
 	}
 
@@ -564,6 +625,30 @@ func dropOldestFromTail(tail []Message, minKeep int) []Message {
 	return dropLeadingToolMsgs(dropped)
 }
 
+// safePairStart returns the index into rest (the non-system messages) where
+// the untouchable safe zone begins: the newest safePairs user/assistant pairs.
+// Nothing in this zone is ever summarised, dropped or truncated — the
+// conversation is only compressed before it, so the live exchange always
+// survives verbatim. The boundary is always a user message when one is
+// reachable, so a tool unit is never split in half; when there are not even
+// safePairs user questions in the history the whole slice is safe (there is
+// nothing older to compress anyway).
+func safePairStart(rest []Message) int {
+	userIdxs := make([]int, 0, len(rest))
+	for i, m := range rest {
+		if m.Role == "user" {
+			userIdxs = append(userIdxs, i)
+		}
+	}
+	if len(userIdxs) == 0 {
+		return 0
+	}
+	if len(userIdxs) <= safePairs {
+		return userIdxs[0]
+	}
+	return userIdxs[len(userIdxs)-safePairs]
+}
+
 const truncMarker = "\n…[truncated to fit context limit]"
 
 // estMessageTokens is contextSize for a single message.
@@ -582,11 +667,11 @@ func estMessageTokens(m Message) int {
 // as a last resort, since re-shredding it destroys the thread of the
 // conversation.
 //
-// protectedFrom is the index where the question-anchored tail begins: those
-// messages are exempt from cutting entirely (they hold the user's questions).
-// Pass len(msgs) to disable the exemption; the legacy 3-message newest window
-// still applies as a floor when protectedFrom leaves nothing older to cut.
-func truncateToTarget(msgs []Message, target int, protectedFrom ...int) []Message {
+// protectedFrom is the index where the safe/question-anchored zone begins:
+// messages at or after it are exempt from cutting entirely — they hold the
+// user's live questions and the newest safePairs pairs. Pass len(msgs) to
+// protect everything (disabling the cut).
+func truncateToTarget(msgs []Message, target int, protectedFrom int) []Message {
 	if target <= 0 || contextSize(msgs) <= target {
 		return msgs
 	}
@@ -594,14 +679,14 @@ func truncateToTarget(msgs []Message, target int, protectedFrom ...int) []Messag
 	copy(out, msgs)
 	markerTok := len(truncMarker) / 4
 
+	// The protected zone [protectedFrom, len(out)) is NEVER cut, even when the
+	// target is unreachable — the safe zone winning over the target is by
+	// design. An out-of-range boundary (e.g. computed before pinned messages
+	// were lifted out) is clamped so the protection always covers at least a
+	// suffix of the output.
 	protectFrom := len(out)
-	if len(protectedFrom) > 0 && protectedFrom[0] >= 0 && protectedFrom[0] < len(out) {
-		protectFrom = protectedFrom[0]
-	}
-	// Legacy floor: at least the newest 3 messages stay out of the cut zone
-	// even when the caller passes no explicit boundary.
-	if len(out)-3 > protectFrom {
-		protectFrom = len(out) - 3
+	if protectedFrom >= 0 && protectedFrom < len(out) {
+		protectFrom = protectedFrom
 	}
 	bySize := func(idx []int) []int {
 		sort.SliceStable(idx, func(a, b int) bool {
@@ -609,7 +694,7 @@ func truncateToTarget(msgs []Message, target int, protectedFrom ...int) []Messag
 		})
 		return idx
 	}
-	var older, newer, summaries []int
+	var older, summaries []int
 	for i := range out {
 		if strings.HasPrefix(textOf(out[i]), summaryPrefix) {
 			summaries = append(summaries, i)
@@ -617,12 +702,17 @@ func truncateToTarget(msgs []Message, target int, protectedFrom ...int) []Messag
 		}
 		if i < protectFrom {
 			older = append(older, i)
-		} else {
-			newer = append(newer, i)
 		}
+		// Messages at or after protectFrom are the protected safe zone —
+		// deliberately not collected: they are never cut.
 	}
-	order := append(bySize(older), bySize(newer)...)
-	order = append(order, bySize(summaries)...)
+	// Cut order: oversized unprotected messages first, then summaries. The
+	// protected zone is NEVER in the cut order: when dropping and unprotected
+	// cutting cannot reach the target, the safe zone wins over the target —
+	// cutting into it destroys the live exchange, which is worse than being
+	// over budget (the request will be rejected by the backend and the caller
+	// reacts to that explicitly).
+	order := append(bySize(older), bySize(summaries)...)
 
 	over := contextSize(out) - target
 	for _, i := range order {

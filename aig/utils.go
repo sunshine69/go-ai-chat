@@ -483,8 +483,13 @@ func saveConfig() {
 		envVars["SUMMARY_MODEL_URL"] = config.SummaryModelUrl
 		changed = true
 	}
-	if config.MaxTokens != 999999 {
+	if config.MaxTokens != noCompressionSentinel {
 		envVars["MAX_TOKENS"] = fmt.Sprintf("%v", config.MaxTokens)
+		changed = true
+	} else if _, exists := envVars["MAX_TOKENS"]; exists {
+		// 999999 = "no compression" — persist it so the setting survives a
+		// restart, then treat it as no budget on load (trimBudget).
+		envVars["MAX_TOKENS"] = strconv.Itoa(noCompressionSentinel)
 		changed = true
 	}
 	// Sampling params: persisted so they survive a restart. 0 means "server
@@ -656,8 +661,8 @@ func loadConfig() *Config {
 		}
 	}
 
-	ctxOversizeFactor := 2.0
-	if f, err := strconv.ParseFloat(u.Getenv("CTX_OVERSIZE", "2"), 32); err == nil {
+	ctxOversizeFactor := ctxOversizeDefault
+	if f, err := strconv.ParseFloat(u.Getenv("CTX_OVERSIZE", "2"), 32); err == nil && f > 0 {
 		ctxOversizeFactor = f
 	}
 
@@ -709,15 +714,43 @@ func loadConfig() *Config {
 		}
 	}
 
-	// CtxOverSizeAllowed is derived from ContextLimit — it must be computed
-	// AFTER the .aigdotenv load above. Previously it was computed before,
-	// so it was always 0 and the "burst within one turn" allowance never worked.
-	if c.ContextLimit > 0 {
-		c.CtxOverSizeAllowed = int(ctxOversizeFactor * float64(c.ContextLimit))
-		fmt.Fprintf(os.Stderr, "[INFO] ctx oversize factor: %f -> %d tokens\n", ctxOversizeFactor, c.CtxOverSizeAllowed)
-	}
+	// Burst allowance: must be derived AFTER the .aigdotenv load above.
+	// Previously it was computed before, so it was always 0 and the "burst
+	// within one turn" allowance never worked.
+	c.CtxOverSizeAllowed = deriveCtxOverSize(c, ctxOversizeFactor)
+	fmt.Fprintf(os.Stderr, "[INFO] ctx oversize factor: %f -> %d tokens\n", ctxOversizeFactor, c.CtxOverSizeAllowed)
 
 	return &c
+}
+
+// ctxOversizeDefault is the default burst multiplier: the context may reach
+// 2× the compression budget within one turn (CTZ_OVERSIZE overrides).
+const ctxOversizeDefault = 2.0
+
+// ctxOversizeFactor reads the configured burst multiplier from CTX_OVERSIZE
+// (persisted via os.Setenv when the session changes, read fresh so a running
+// process picks it up). Falls back to the default on garbage input.
+func ctxOversizeFactor() float64 {
+	if f, err := strconv.ParseFloat(os.Getenv("CTX_OVERSIZE"), 64); err == nil && f > 0 {
+		return f
+	}
+	return ctxOversizeDefault
+}
+
+// deriveCtxOverSize computes the tool-burst ceiling — the largest estimated
+// context allowed while the model is mid tool-call loop, without trimming.
+// It is derived from the compression budget (the /maxtoken setting, tightened
+// by ContextLimit when set) so a MaxTokens-only config gets the same 2×
+// allowance as a ContextLimit-only one.
+func deriveCtxOverSize(c Config, factor float64) int {
+	base := trimBudget(c)
+	if base <= 0 {
+		base = c.ContextLimit
+	}
+	if base <= 0 {
+		return 0
+	}
+	return int(factor * float64(base))
 }
 
 // Handle buggy llama-server not to populate tool call with Qwen model

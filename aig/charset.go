@@ -457,6 +457,13 @@ func repairToolCallsForEndpoint(msgs []Message) []Message {
 			}
 			if k < len(lastToolCallIDs) {
 				fixed.ToolCallID = lastToolCallIDs[k]
+			} else {
+				// More tool results than calls in the preceding turn — the
+				// stream collapsed several calls onto one index or a result
+				// arrived without its call. Synthesize a fresh id so the
+				// message is still well-formed; the model may not correlate
+				// it, but an empty tool_call_id is a hard endpoint rejection.
+				fixed.ToolCallID = syntheticID()
 			}
 		}
 		out = append(out, fixed)

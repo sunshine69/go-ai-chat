@@ -1,6 +1,7 @@
 package main
 
 import "testing"
+
 // llama-server accepts none/low/medium/high/xhigh/max as top-level
 // reasoning_effort, so xhigh and max pass through verbatim; near-miss
 // spellings fold into the nearest level and unknowns are rejected.
@@ -10,7 +11,7 @@ func TestNormalizeReasoningEffort(t *testing.T) {
 		"med": "medium", "mid": "medium", "off": "none", "false": "none",
 		"none": "none", "minimal": "low", "min": "low", "low": "low",
 		"extra": "xhigh",
-		"": "", "default": "", "reset": "", "clear": "",
+		"":      "", "default": "", "reset": "", "clear": "",
 	} {
 		got, ok := normalizeReasoningEffort(in)
 		if !ok || got != want {

@@ -27,13 +27,17 @@ func TestContextSizeCountsThinking(t *testing.T) {
 		msg("system", "sys", ""),
 		msg("user", "hello", ""),
 		msg("assistant", "", big(4000)),
+		// Enough older material that the drop-oldest path has something to
+		// work with — the newest user/assistant pairs are protected by the
+		// safe zone and stay verbatim.
+		msg("user", "old question", ""),
+		msg("assistant", big(5000), ""),
 	}
 	if got := contextSize(msgs); got < 1000 {
 		t.Fatalf("thinking not counted: got %d, want >1000", got)
 	}
-	// Reasoning must be dropped with its message.
-	trimmed := trimContext(context.Background(), Config{ContextLimit: 100}, msgs)
-	if got := contextSize(trimmed); got > 100 {
+	trimmed := trimContext(context.Background(), Config{ContextLimit: 1000}, msgs)
+	if got := contextSize(trimmed); got > 1000 {
 		t.Fatalf("still over limit after trim: %d", got)
 	}
 	for _, m := range trimmed {
@@ -44,7 +48,10 @@ func TestContextSizeCountsThinking(t *testing.T) {
 }
 
 func TestShouldTrim(t *testing.T) {
-	cfg := Config{ContextLimit: 4000, CtxOverSizeAllowed: 8000}
+	// MaxTokens set: compression triggers when the context is under 50% of
+	// MaxTokens; ContextLimit only tightens the budget. foundAndExecToolCall
+	// relaxes the trigger to CtxOverSizeAllowed (the 2× burst).
+	cfg := Config{MaxTokens: 8000, CtxOverSizeAllowed: 8000}
 	cases := []struct {
 		name  string
 		est   int
@@ -52,22 +59,70 @@ func TestShouldTrim(t *testing.T) {
 		trunc bool
 		want  bool
 	}{
-		{"quiet turn over limit", 4500, false, false, true},
-		{"tool burst under ceiling", 5000, true, false, false},
-		{"tool burst over ceiling", 8500, true, false, true},
+		{"over half budget", 4500, false, false, true},
+		{"tool burst at ceiling", 8500, true, false, true},
 		{"truncated at 4900", 4900, true, true, true},
-		{"under limit", 1000, true, true, false},
-		{"truncated but estimate under limit", 1200, true, true, false},
+		{"under half budget", 1000, true, true, false},
+		{"truncated but estimate under half budget", 1200, true, true, false},
 	}
 	for _, c := range cases {
 		if got := shouldTrim(cfg, c.est, c.tools, c.trunc); got != c.want {
 			t.Errorf("%s: got %v want %v", c.name, got, c.want)
 		}
 	}
-	// ContextLimit == 0 means compression is off; only the reactive overflow
-	// path in askAI may trim in that configuration.
-	if shouldTrim(Config{}, 90000, true, true) {
-		t.Error("limit disabled: shouldTrim returned true")
+
+	// MaxTokens set, no ContextLimit: exactly the max-token rule.
+	cfg = Config{MaxTokens: 50000}
+	if shouldTrim(cfg, 24999, false, false) {
+		t.Error("under half of max tokens: shouldTrim returned true")
+	}
+	if !shouldTrim(cfg, 25000, false, false) {
+		t.Error("at half of max tokens: shouldTrim returned false")
+	}
+	if !shouldTrim(cfg, 60000, false, false) {
+		t.Error("over max tokens: shouldTrim returned false")
+	}
+
+	// Mid tool-call burst: the threshold relaxes to CtxOverSizeAllowed (2× the
+	// budget by default), so 90000 under a 100000 ceiling must NOT compress —
+	// the model is allowed to carry full tool results through a burst.
+	cfg = Config{MaxTokens: 50000, CtxOverSizeAllowed: 100000}
+	if shouldTrim(cfg, 90000, true, false) {
+		t.Error("tool burst under the ceiling: shouldTrim returned true")
+	}
+	if !shouldTrim(cfg, 110000, true, false) {
+		t.Error("tool burst past the ceiling: shouldTrim returned false")
+	}
+	// A backend cut-off overrides the burst allowance: the normal trigger is
+	// half the budget, so 40000 (< 50000 ceiling) must compress anyway.
+	if !shouldTrim(cfg, 40000, true, true) {
+		t.Error("truncated mid-burst under the budget: shouldTrim returned false")
+	}
+	// No burst flag: the normal trigger is half the budget, so 30000
+	// (> 25000) must compress even though it is under the burst ceiling.
+	if !shouldTrim(cfg, 30000, false, false) {
+		t.Error("no tool burst, over half budget: shouldTrim returned false")
+	}
+
+	// MaxTokens not set: nothing is trimmed below the 20000 floor.
+	if shouldTrim(Config{}, 19999, false, false) {
+		t.Error("no max tokens, under floor: shouldTrim returned true")
+	}
+	if !shouldTrim(Config{}, 20000, false, false) {
+		t.Error("no max tokens, at floor: shouldTrim returned false")
+	}
+	if shouldTrim(Config{}, 5000, true, true) {
+		t.Error("no max tokens, under floor despite truncation: shouldTrim returned true")
+	}
+
+	// No max tokens but an explicit context limit: the limit still applies,
+	// once the floor is cleared.
+	cfg = Config{ContextLimit: 30000, CtxOverSizeAllowed: 60000}
+	if !shouldTrim(cfg, 31000, false, false) {
+		t.Error("over context limit past the floor: shouldTrim returned false")
+	}
+	if shouldTrim(cfg, 20000, false, false) {
+		t.Error("under context limit: shouldTrim returned true")
 	}
 }
 

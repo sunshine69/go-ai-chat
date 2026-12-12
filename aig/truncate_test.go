@@ -19,7 +19,7 @@ func TestTruncateToTargetCutsLargestFirst(t *testing.T) {
 		msg("user", "current request", ""),
 	}
 	target := 800
-	out := truncateToTarget(msgs, target)
+	out := truncateToTarget(msgs, target, len(msgs))
 
 	if got := contextSize(out); got > target {
 		t.Fatalf("target not reached: %d > %d", got, target)
@@ -56,7 +56,7 @@ func TestTruncateToTargetKeepsToolCallIDs(t *testing.T) {
 		{Role: "tool", Content: big(4000), ToolCallID: "keep-me"},
 		msg("user", "ask", ""),
 	}
-	out := truncateToTarget(msgs, 600)
+	out := truncateToTarget(msgs, 600, len(msgs))
 	found := false
 	for _, m := range out {
 		for _, tc := range m.ToolCalls {
@@ -75,11 +75,11 @@ func TestTruncateToTargetKeepsToolCallIDs(t *testing.T) {
 
 func TestTruncateToTargetNoOpUnderTarget(t *testing.T) {
 	msgs := []Message{msg("system", "s", ""), msg("user", "hi", "")}
-	out := truncateToTarget(msgs, 5000)
+	out := truncateToTarget(msgs, 5000, len(msgs))
 	if len(out) != len(msgs) || out[1].Content != "hi" {
 		t.Fatal("under-target context was modified")
 	}
-	if truncateToTarget(msgs, 0) == nil {
+	if truncateToTarget(msgs, 0, len(msgs)) == nil {
 		t.Fatal("target 0 must be a no-op, not a wipe")
 	}
 }
