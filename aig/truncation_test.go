@@ -168,9 +168,11 @@ func TestTrimSafeZoneSurvivesToolChatterTail(t *testing.T) {
 // shouldTrim budget rules
 // ---------------------------------------------------------------------------
 
-// With MaxTokens set the budget is MaxTokens/2 (ContextLimit only tightens
-// it). Without MaxTokens the floor applies, then ContextLimit / the burst
-// ceiling, and a truncation signal overrides the burst allowance.
+// Rule 2: size >= MaxTokens compresses (ContextLimit only tightens the
+// budget). Rule 3: mid tool-call the burst allowance (CtxOverSizeAllowed,
+// 2× the budget by default) lifts the trigger. Rule 4: below the floor
+// (MaxTokens/2, or 20000 by default) nothing is ever trimmed — not even
+// with a truncation signal.
 func TestShouldTrimBudgets(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -180,12 +182,13 @@ func TestShouldTrimBudgets(t *testing.T) {
 		truncated bool
 		want      bool
 	}{
-		{"maxtokens: under half budget", Config{MaxTokens: 4000}, 1999, false, false, false},
-		{"maxtokens: at half budget", Config{MaxTokens: 4000}, 2000, false, false, true},
+		{"maxtokens: under floor", Config{MaxTokens: 4000}, 1999, false, false, false},
+		{"maxtokens: at budget", Config{MaxTokens: 4000}, 4000, false, false, true},
 		{"maxtokens: stricter ctx limit tightens", Config{MaxTokens: 4000, ContextLimit: 1000}, 1000, false, false, true},
 		{"maxtokens: burst under ceiling", Config{MaxTokens: 4000, CtxOverSizeAllowed: 8000}, 7000, true, false, false},
 		{"maxtokens: burst past ceiling", Config{MaxTokens: 4000, CtxOverSizeAllowed: 8000}, 8500, true, false, true},
-		{"maxtokens: truncated overrides burst", Config{MaxTokens: 4000, CtxOverSizeAllowed: 8000}, 2500, true, true, true},
+		{"maxtokens: truncation overrides burst, over budget", Config{MaxTokens: 4000, CtxOverSizeAllowed: 8000}, 4500, true, true, true},
+		{"maxtokens: truncation under budget stays put", Config{MaxTokens: 4000, CtxOverSizeAllowed: 8000}, 2500, true, true, false},
 		// The floor (20000 tokens) only applies with no MaxTokens setting,
 		// so the ContextLimit/ceiling rows below stay above it.
 		{"no maxtokens: under floor", Config{ContextLimit: 500}, 5000, false, false, false},

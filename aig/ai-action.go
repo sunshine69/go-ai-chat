@@ -95,58 +95,61 @@ func trimTarget(config Config) int {
 	return config.ContextLimit // may be 0 → trimContext's 60% fallback
 }
 
+// trimFloor is the do-nothing floor: below it the context is small enough
+// and nothing is ever compressed — not even by /trimctx auto. It is
+// MaxTokens/2 when the max-token setting is set, else the 20000-token
+// default floor.
+func trimFloor(config Config) int {
+	if budget := trimBudget(config); budget > 0 {
+		return budget / 2
+	}
+	return defaultCompressFloorTokens
+}
+
 // shouldTrim decides whether the context is compressed before the next
 // request. The check runs at the top of every turn — after the previous turn
 // appended its assistant reply and tool results — so growth is caught as soon
-// as it crosses the limit.
+// as it crosses the limit. The four rules, in precedence order:
 //
-//   - MaxTokens set → compression triggers when the context reaches 50% of
-//     the trim budget (MaxTokens, tightened by ContextLimit when set). The
-//     budget value itself is where trimContext compresses TO, so one
-//     compression lands the history under the /maxtoken setting.
-//   - MaxTokens not set → below the 20000-token floor nothing is trimmed.
-//   - foundAndExecToolCall relaxes the threshold to the burst ceiling
-//     (CtxOverSizeAllowed = 2× the budget) so the model keeps full tool
-//     results during a tool burst, but only while that budget is unspent:
-//     past the ceiling the normal budget applies again.
+//  1. The newest safePairs (5) user/assistant pairs are always protected —
+//     that lives in trimContext, not here.
+//  2. size >= MaxTokens → compress (to the MaxTokens budget).
+//  3. Mid tool-call loop (foundAndExecToolCall) a burst is allowed: the
+//     allowance doubles to 2× MaxTokens (CtxOverSizeAllowed) — a backend
+//     cut-off (truncated) overrides the burst allowance.
+//  4. size < trimFloor (MaxTokens/2, or 20000 by default) → do nothing,
+//     regardless of the other rules. Rule 4 has the final say: a context
+//     that small is never worth compressing.
 func shouldTrim(config Config, estTokens int, foundAndExecToolCall, truncated bool) bool {
-	// MaxTokens is the max-token setting: it defines the compression budget.
-	// Without it the floor below applies.
-	if budget := trimBudget(config); budget > 0 {
-		// The normal trigger is 50% of the budget; the budget value itself is
-		// the compression target (trimTarget).
-		threshold := budget / 2
-		ceiling := threshold
-		if foundAndExecToolCall && config.CtxOverSizeAllowed > ceiling {
-			ceiling = config.CtxOverSizeAllowed
-		}
-		// A cut-off generation means the backend ran out of room: the burst
-		// allowance does not apply to a request the backend already rejected.
-		if truncated {
-			return estTokens >= threshold
-		}
-		return estTokens >= ceiling
-	}
-	// No max-token setting: leave small contexts alone entirely.
-	if estTokens < defaultCompressFloorTokens {
+	// Rule 4: below the floor the context is small — leave it alone.
+	if estTokens < trimFloor(config) {
 		return false
 	}
-	// A configured context limit still trims the usual way.
-	if config.ContextLimit > 0 {
-		ceiling := config.ContextLimit
-		if foundAndExecToolCall && config.CtxOverSizeAllowed > ceiling {
-			ceiling = config.CtxOverSizeAllowed
+	budget := trimBudget(config)
+	if budget > 0 {
+		if foundAndExecToolCall && !truncated {
+			// Rule 3: within a tool-call turn, allow the burst up to 2× the
+			// budget before compressing.
+			ceiling := config.CtxOverSizeAllowed
+			if ceiling <= budget {
+				ceiling = 2 * budget
+			}
+			return estTokens >= ceiling
 		}
-		// A cut-off generation means the backend ran out of room. That
-		// overrides the tool-burst allowance — but only when the estimate
-		// corroborates it, so a plain max_tokens cutoff on a small context
-		// is not trimmed.
-		if truncated {
-			return estTokens >= config.ContextLimit
-		}
-		return estTokens >= ceiling
+		// Rule 2: at or over the budget, compress.
+		return estTokens >= budget
 	}
-	// Nothing configured and above the floor: trim to keep the request sane.
+	if config.ContextLimit > 0 {
+		if foundAndExecToolCall && !truncated {
+			ceiling := config.CtxOverSizeAllowed
+			if ceiling <= config.ContextLimit {
+				ceiling = 2 * config.ContextLimit
+			}
+			return estTokens >= ceiling
+		}
+		return estTokens >= config.ContextLimit
+	}
+	// Nothing configured, above the floor: trim to keep the request sane.
 	return true
 }
 
@@ -171,7 +174,7 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 	// We also detect and handle various failure modes (stall, cutoff, thinking loops) and nudge the model to continue or change its approach by crafting a user message that tells it to continue or change its thinking.
 	for {
 		var _trimContext = func() {
-			fmt.Fprintf(os.Stderr, "📊 Context size: ~%d tokens (budget: %d, trigger at 50%%). Start triming context ... ", estimateTokens(workingMsgs), trimBudget(config))
+			fmt.Fprintf(os.Stderr, "📊 Context size: ~%d tokens (compress at budget: %d). Start triming context ... ", estimateTokens(workingMsgs), trimBudget(config))
 			workingMsgs = trimContext(ctx, config, workingMsgs)
 			fmt.Fprintln(os.Stderr, "done")
 		}
@@ -179,11 +182,16 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 
 		// Reactive trim when no limit is configured: the backend told us the
 		// previous request overflowed, so compress before sending again.
-		if config.ContextLimit <= 0 && lastRequestWasTruncated {
+		// The floor still applies (rule 4): a context below trimFloor is
+		// small, so the cut-off was an output max_tokens limit, not a
+		// context overflow — leave it alone.
+		if config.ContextLimit <= 0 && lastRequestWasTruncated && currentEstToken >= trimFloor(config) {
 			lastRequestWasTruncated = false
 			fmt.Fprintf(os.Stderr, "📊 Backend reported overflow: ~%d tokens (no limit set). Trimming context... ", currentEstToken)
 			workingMsgs = trimContext(ctx, config, workingMsgs)
 			fmt.Fprintln(os.Stderr, "done")
+		} else {
+			lastRequestWasTruncated = false
 		}
 
 		if shouldTrim(config, currentEstToken, foundAndExecToolCall, lastRequestWasTruncated) {

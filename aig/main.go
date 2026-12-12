@@ -666,6 +666,14 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 			return
 		}
 		if arg == "auto" {
+			// Rule 4: below the floor (MaxTokens/2, or 20000 by default) the
+			// context is small enough — auto mode does nothing. Use an explicit
+			// index/range if you really want to cut.
+			size := contextSize(*history)
+			if size < trimFloor(*config) {
+				fmt.Fprintf(os.Stderr, "ℹ️  Context ~%d tokens is under the compression floor (%d) — /trimctx auto did nothing. Use /trimctx <range> to cut manually.\n", size, trimFloor(*config))
+				return
+			}
 			*history = trimContext(context.TODO(), *config, *history)
 			return
 		}
