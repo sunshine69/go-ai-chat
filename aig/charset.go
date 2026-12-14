@@ -47,6 +47,7 @@ package main
 // separate modules, so the code is duplicated rather than shared.
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -410,6 +411,20 @@ func repairToolCallShape(tc *ToolCall, syntheticID func() string) bool {
 	}
 	if strings.TrimSpace(tc.Function.Arguments) == "" {
 		tc.Function.Arguments = "{}"
+		changed = true
+	} else if !json.Valid([]byte(tc.Function.Arguments)) {
+		// The arguments are stored as raw model output and a blind context
+		// cut (cutToFit) can sever a string literal mid-way — the strict
+		// endpoint parser rejects the whole history with parse_error.101
+		// (missing closing quote), which the charset wire pass CANNOT fix
+		// because it only escapes control bytes. Repair the JSON structure
+		// itself here: close severed strings/brackets so the document is
+		// parseable again. If nothing salvageable remains, fall back to {}.
+		if repaired := repairTruncatedJSON(tc.Function.Arguments); json.Valid([]byte(repaired)) {
+			tc.Function.Arguments = repaired
+		} else {
+			tc.Function.Arguments = "{}"
+		}
 		changed = true
 	}
 	return changed

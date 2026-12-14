@@ -745,8 +745,15 @@ func truncateToTarget(msgs []Message, target int, protectedFrom int) []Message {
 			if budget >= argsTok {
 				continue
 			}
-			m.ToolCalls[j].Function.Arguments = cutToFit(args, budget)
-			over -= argsTok - (budget + markerTok)
+			// JSON-aware cut: a blind slice lands mid-string and the strict
+			// endpoint parser then rejects the whole history (parse_error.101
+			// — missing closing quote), which no charset pass can repair.
+			m.ToolCalls[j].Function.Arguments = truncateJSONArgs(args, budget)
+			// Re-measure: the repaired document (marker key + canonicalised
+			// escaping) is rarely exactly budgetTok — account for the real
+			// size so `over` converges.
+			newArgsTok := len(m.ToolCalls[j].Function.Arguments) / 4
+			over -= argsTok - newArgsTok
 		}
 
 		text, isString := m.Content.(string)
@@ -790,6 +797,130 @@ func cutToFit(text string, budgetTok int) string {
 		return text[:mid] + truncMarker + text[len(text)-tailKeep:]
 	}
 	return text[:mid] + truncMarker
+}
+
+// truncateJSONArgs cuts a JSON document (the tool-call `arguments` field) down
+// to ~budgetTok tokens and REPAIRS the severed structure so the result is
+// still valid JSON — a strict parser must accept it.
+//
+// cutToFit slices blind, and a blind slice of {"command":"grep -rln \"glu…
+// lands mid-string: no closing quote, dangling escape, unclosed bracket. The
+// endpoint then rejects the WHOLE history with parse_error.101 (missing
+// closing quote), and the charset sanitizer can't save it — its wire pass
+// only escapes control bytes, it never closes a severed string. The session
+// dies with "Retry budget exhausted". This is the JSON-aware replacement.
+func truncateJSONArgs(args string, budgetTok int) string {
+	keep := budgetTok * 4
+	if keep >= len(args) || args == "" {
+		return args
+	}
+	// Same spirit as cutToFit — head carries the command, tail carries the
+	// trailing options/flags — but the head is repaired to a valid JSON
+	// value first. A tail splice inside a string value would need its own
+	// repair; keeping the head alone is the safe contract: whatever survives
+	// is parseable on its own.
+	repaired := repairTruncatedJSON(args[:keep])
+	// The truncation marker rides INSIDE the document (as a map key or an
+	// array element), never as raw trailing text — a raw suffix after a
+	// complete JSON value is itself a parse error. The round-trip also
+	// canonicalises escaping; UseNumber keeps numeric arguments exact.
+	dec := json.NewDecoder(strings.NewReader(repaired))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return repaired // repairTruncatedJSON guarantees validity; be safe
+	}
+	changed := false
+	switch t := v.(type) {
+	case map[string]any:
+		t["_aig_truncated"] = "…[truncated to fit context limit]"
+		changed = true
+	case []any:
+		v = append(t, "…[truncated to fit context limit]")
+		changed = true
+	}
+	if changed {
+		if b, err := json.Marshal(v); err == nil {
+			return string(b)
+		}
+	}
+	return repaired
+}
+
+// repairTruncatedJSON makes a JSON document that was cut off mid-stream
+// parseable again: it closes a string severed in its middle (dropping any
+// dangling escape first), appends the markers inside it as escaped text, and
+// closes any containers left open. If the result is still not valid JSON —
+// a dangling key ("{\"a\""), a trailing comma, a partial escape — it drops
+// bytes from the payload end one at a time until the strict parser accepts
+// the document. The marker is always appended as escaped text so the model
+// can see WHAT was cut even though the tail is gone.
+func repairTruncatedJSON(s string) string {
+	markerEsc := "\\n\\u2026[truncated to fit context limit]"
+	const maxOpen = 64 // depth guard against pathological nesting
+
+	var stack []byte // expected closing chars, innermost last
+	inStr := false
+	esc := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case inStr && esc:
+			esc = false
+		case inStr && c == '\\':
+			esc = true
+		case inStr && c == '"':
+			inStr = false
+		case !inStr && c == '"':
+			inStr = true
+		case !inStr && c == '{':
+			if len(stack) < maxOpen {
+				stack = append(stack, '}')
+			}
+		case !inStr && c == '[':
+			if len(stack) < maxOpen {
+				stack = append(stack, ']')
+			}
+		case !inStr && (c == '}' || c == ']'):
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+		}
+	}
+
+	// Build the closers that the scan left open, innermost last.
+	var closers strings.Builder
+	for i := len(stack) - 1; i >= 0; i-- {
+		closers.WriteByte(stack[i])
+	}
+	closersStr := closers.String()
+
+	// The payload with a severed string closed: drop a dangling backslash,
+	// then terminate the literal with the marker as escaped text.
+	payload := s
+	if esc {
+		payload = payload[:len(payload)-1] // truncated mid-escape
+	}
+	if inStr {
+		payload += markerEsc + `"`
+	}
+
+	if json.Valid([]byte(payload+closersStr)) {
+		return payload + closersStr
+	}
+	// Still invalid (dangling key, trailing comma, partial \uXXXX, …): drop
+	// payload bytes from the end until the strict parser accepts it. The
+	// closers are re-appended every round, so the loop terminates at the
+	// shortest valid prefix — for {"command":"ab…" that is the whole
+	// repaired document; for degenerate cases it collapses to {} or [].
+	for len(payload) > 0 {
+		payload = payload[:len(payload)-1]
+		candidate := payload + closersStr
+		if json.Valid([]byte(candidate)) {
+			return candidate
+		}
+	}
+	return payload + closersStr
 }
 
 // textOf returns the text payload of a message, "" for structured content.
