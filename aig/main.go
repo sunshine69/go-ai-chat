@@ -1533,7 +1533,12 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 			// MaxTokens-only config keeps the stale/zero allowance and the
 			// burst never applies.
 			config.CtxOverSizeAllowed = deriveCtxOverSize(*config, ctxOversizeFactor())
-			fmt.Fprintf(os.Stderr, "Maxtokens set to: %d (burst ceiling: %d)\n", config.MaxTokens, config.CtxOverSizeAllowed)
+			// Report the effective trim budget, not raw MaxTokens: with
+			// CONTEXT_LIMIT set below MaxTokens the budget is CONTEXT_LIMIT,
+			// so printing MaxTokens made the ceiling look derived from the
+			// wrong number (e.g. 2×90000 vs the real 2×40000).
+			fmt.Fprintf(os.Stderr, "Maxtokens set to: %d (trim budget: %d, burst ceiling: %d)\n",
+				config.MaxTokens, trimBudget(*config), config.CtxOverSizeAllowed)
 			if !nonInteractive {
 				saveConfig()
 			}

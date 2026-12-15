@@ -221,7 +221,13 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 		trimmed := concat(system, rest)
 		quiet := trimQuietOrphanWarnings
 		trimQuietOrphanWarnings = true
-		for contextSize(trimmed) > target && len(trimmed) > protectFrom {
+		// Never drop into emptiness: the API rejects an empty messages list
+		// ("messages must be a non-empty list"), so the drop loop must never
+		// reach zero messages. protectFrom can be 0 (no system head, no
+		// reachable user boundary — e.g. a history that is one oversized tool
+		// result), and the bare `len(trimmed) > protectFrom` guard let the
+		// loop drop everything. Keep at least ONE message.
+		for contextSize(trimmed) > target && len(trimmed) > 1 {
 			next := dropOldestUnit(trimmed, len(system))
 			if len(next) == len(trimmed) {
 				break // no progress — stop rather than spin
@@ -260,7 +266,9 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 		trimmed := concat(system, rest)
 		quiet := trimQuietOrphanWarnings
 		trimQuietOrphanWarnings = true
-		for contextSize(trimmed) > target && len(trimmed) > protectFrom {
+		// Never drop into emptiness — the API rejects an empty messages list,
+		// so keep at least one message even when protectFrom is 0.
+		for contextSize(trimmed) > target && len(trimmed) > 1 {
 			next := dropOldestUnit(trimmed, len(system))
 			if len(next) == len(trimmed) {
 				break // no progress — stop rather than spin
@@ -271,7 +279,12 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 		return truncateToTarget(trimmed, target, protectFrom)
 	}
 
-	head := rest[:keepHead]
+	// Non-empty guarantee: the API rejects an empty messages list
+	// ("messages must be a non-empty list"), so the trimmed result must
+	// always carry at least the system head plus the newest messages.
+	// keepHead can be 0 when rest is shorter than keepHead or when rest is
+	// empty (a pure-system history) — clamp defensively.
+	head := rest[:min(keepHead, len(rest))]
 	// Question-anchored tail: last keepTail messages, grown toward the start
 	// when needed so the preserved tail actually contains user questions
 	// (never a pure tool-call strip). computeTailStart already prefers a
@@ -280,6 +293,23 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 	middle := rest[keepHead:tailStart]
 	tail := rest[tailStart:]
 	tail = dropLeadingToolMsgs(tail)
+
+	// Non-empty tail guarantee: a degenerate boundary (tailStart clamped to
+	// middleEnd with nothing after it) would leave `tail` empty, and if the
+	// safe zone also collapses the whole history could trim down to nothing
+	// after the summary — the API then rejects the request with "messages
+	// must be a non-empty list". Always keep at least the newest message so
+	// the trimmed history carries the live exchange even in degenerate cases.
+	if len(tail) == 0 && len(rest) > 0 {
+		tail = rest[len(rest)-1:]
+		tail = dropLeadingToolMsgs(tail)
+		if len(tail) == 0 {
+			// A lone tool message cannot start a turn — keep it verbatim
+			// anyway rather than send an empty list; the endpoint-parse
+			// recovery path in askAI repairs it on the next attempt.
+			tail = rest[len(rest)-1:]
+		}
+	}
 
 	if len(middle) == 0 {
 		fmt.Fprintln(os.Stderr, "no middle messages to compress — dropping oldest messages to make room")
@@ -619,8 +649,13 @@ func dropOldestFromTail(tail []Message, minKeep int) []Message {
 	}
 	dropped := dropOldestUnit(tail, 0)
 	if len(dropped) == len(tail) {
-		// Nothing droppable — force progress so the caller's loop cannot spin.
-		dropped = tail[1:]
+		// Nothing droppable — force progress so the caller's loop cannot
+		// spin, but NEVER into emptiness: the API rejects an empty messages
+		// list, so a one-message tail is kept as-is instead of being sliced
+		// away.
+		if len(tail) > 1 {
+			dropped = tail[1:]
+		}
 	}
 	return dropLeadingToolMsgs(dropped)
 }

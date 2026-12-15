@@ -83,6 +83,12 @@ func readFileContent(targetPath string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to read file: %w", err)
 	}
+	// Cap the inline content: read_file returns straight into the model's
+	// context, so a giant file must not flood it. Truncate and point at the
+	// text tools for the rest.
+	if len(content) > MAX_OUPUT_SIZE {
+		return "", fmt.Errorf("file too large to return inline (%d bytes, limit %d). Use text tools instead (text_head/text_tail/text_section/text_grep/text_lines) to read parts of '%s'", len(content), MAX_OUPUT_SIZE, cleanPath)
+	}
 	return string(content), nil
 }
 
@@ -107,8 +113,14 @@ func fetchAndConvert(url string, client http.Client) (string, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		// Cap the error body: fetch_url returns this error text directly into
+		// the model's context, so a huge 4xx/500 page must not flood it.
 		body, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("HTTP error: %d %s\nResponse body: %s", resp.StatusCode, resp.Status, string(body))
+		head := string(body)
+		if len(body) > MAX_OUPUT_SIZE {
+			head = string(body[:MAX_OUPUT_SIZE]) + fmt.Sprintf("...[truncated, %d bytes total]", len(body))
+		}
+		return "", fmt.Errorf("HTTP error: %d %s\nResponse body: %s", resp.StatusCode, resp.Status, head)
 	}
 
 	body, err := io.ReadAll(resp.Body)

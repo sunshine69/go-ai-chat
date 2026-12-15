@@ -936,8 +936,28 @@ func (t *BaseToolManager) httpRequest(ctx context.Context, request mcp.CallToolR
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Error bodies can be huge (500 pages, stack dumps). Cap them inline
+		// and spill the rest to a file so the tool result never floods the
+		// context — same contract as the success path below.
 		respBody, _ := io.ReadAll(resp.Body)
-		return mcp.NewToolResultError(fmt.Sprintf("HTTP %d: %s\nBody: %s", resp.StatusCode, resp.Status, string(respBody))), nil
+		head := string(respBody)
+		fullLen := len(respBody)
+		truncated := false
+		if fullLen > MAX_OUPUT_SIZE {
+			head = string(respBody[:MAX_OUPUT_SIZE])
+			truncated = true
+		}
+		msg := fmt.Sprintf("HTTP %d: %s\nBody: %s", resp.StatusCode, resp.Status, head)
+		if truncated {
+			if tmpDir, merr := os.MkdirTemp("", "mcp-tool"); merr == nil {
+				filePath := filepath.Join(tmpDir, "http-request-error-body.txt")
+				if werr := os.WriteFile(filePath, respBody, 0o640); werr == nil {
+					msg = fmt.Sprintf("HTTP %d: %s\nBody (first %d bytes): %s\n\nFull body saved to file: %s (%d bytes). Use text tools (text_grep/text_section) to extract — do NOT read the whole file. Clean up after use.",
+						resp.StatusCode, resp.Status, MAX_OUPUT_SIZE, head, filePath, fullLen)
+				}
+			}
+		}
+		return mcp.NewToolResultError(msg), nil
 	}
 
 	respBody, err := io.ReadAll(resp.Body)

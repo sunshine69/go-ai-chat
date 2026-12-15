@@ -50,6 +50,14 @@ func dropLeadingToolMsgs(msgs []Message) []Message {
 	if !quiet {
 		fmt.Fprintf(os.Stderr, "⚠️  Dropping %d orphan tool-result message(s) at the head of the kept context\n", i)
 	}
+	// Never empty the list: the API rejects an empty messages list. When the
+	// whole slice is orphan tool results (a degenerate history — e.g. one
+	// oversized tool result with no system head), keeping the first message
+	// beats sending nothing; the endpoint-parse recovery path in askAI
+	// repairs the shape on the next attempt.
+	if i >= len(msgs) {
+		return msgs[:1]
+	}
 	return msgs[i:]
 }
 
@@ -544,6 +552,15 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) (string, string, []ToolCall, error) {
 	globalStats.StreamStarted()
 	defer globalStats.StreamFinished()
+
+	// The API rejects an empty messages list with
+	// "messages must be a non-empty list: send at least one message".
+	// Never build the request with zero messages — treat it as a context
+	// overflow so askAI trims and retries instead of burning the retry
+	// budget on an unfixable 400.
+	if len(msgs) == 0 {
+		return "", "", nil, fmt.Errorf("%w: history is empty — nothing to send", errContextExceeded)
+	}
 
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	defer cancelStream() // Clean up resources when function exits

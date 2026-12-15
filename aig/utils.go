@@ -718,7 +718,11 @@ func loadConfig() *Config {
 	// Previously it was computed before, so it was always 0 and the "burst
 	// within one turn" allowance never worked.
 	c.CtxOverSizeAllowed = deriveCtxOverSize(c, ctxOversizeFactor)
-	fmt.Fprintf(os.Stderr, "[INFO] ctx oversize factor: %f -> %d tokens\n", ctxOversizeFactor, c.CtxOverSizeAllowed)
+	// Report as a multiplier, not a raw float: "%f" printed "2.000000" which
+	// read like a token count (a 2-million context) rather than a 2× burst
+	// allowance. Show the budget it was derived from too.
+	fmt.Fprintf(os.Stderr, "[INFO] ctx burst ceiling: %.2fx trim budget (%d) = %d tokens\n",
+		ctxOversizeFactor, trimBudget(c), c.CtxOverSizeAllowed)
 
 	return &c
 }
