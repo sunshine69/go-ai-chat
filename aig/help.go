@@ -124,7 +124,8 @@ Context management:
   /stat                        print stats since the current start time
   /reset start                 print stats and reset the start time (keeps the
                                session)
-  /ctx <N>|off                 set context token limit (auto-trim when
+  /ctx                         show the context limit and current usage
+  /ctx set <N>|off             set context token limit (auto-trim when
                                exceeded; min 500) or disable the limit
   /trimctx <idx|range|auto>    remove messages at index or range
                                (e.g. 3-5, -1--3); "auto" uses the current
@@ -154,7 +155,6 @@ Model selection and tuning:
                                max fold to the nearest). 'default' omits the
                                field so the model uses its own default. Saved
                                to .aigdotenv as REASONING_EFFORT
-  /maxtoken <N>                set the max tokens in the payload
   /timeout | /t <dur>          set request timeout (e.g. 30s, 5m, 1h)
   /p                           dump the current config (JSON) and MCP status
 

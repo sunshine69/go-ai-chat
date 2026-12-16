@@ -65,35 +65,17 @@ func dropLeadingToolMsgs(msgs []Message) []Message {
 // not print the same orphan warning once per dropped unit.
 var trimQuietOrphanWarnings bool
 
-// noCompressionSentinel is the legacy MAX_TOKENS value that means
-// "compression off". It predates the sentinel check in saveConfig (which
-// simply skipped persisting it); it is now honoured as an explicit budget of
-// 0 so /maxtoken 999999 keeps working as the documented "never trim" setting.
+// noCompressionSentinel is the legacy MAX_TOKENS value that meant
+// "compression off". /maxtoken is gone — /ctx off disables trimming — so the
+// constant is kept only so old dotenv MAX_TOKENS lines parse harmlessly.
 const noCompressionSentinel = 999999
 
 // trimBudget returns the compression budget for a config: the largest
 // estimated context size that may sit in the working history before the next
-// request compresses. MaxTokens (the /maxtoken setting) governs the budget —
-// a ContextLimit, when configured, only tightens it. 0 means "no budget".
-//
-// trimTarget uses the same rule for where trimContext compresses TO, so the
-// trim decision and the trim target never disagree (before this split the
-// trigger was MaxTokens/2 while the target was ContextLimit/2 or an arbitrary
-// 60% fallback).
+// request compresses. ContextLimit (the single /ctx set setting) governs it;
+// 0 means "no budget" (trimming disabled).
 func trimBudget(config Config) int {
-	budget := config.MaxTokens
-	if budget == noCompressionSentinel {
-		// 999999 is the sentinel for "compression off": the user asked for
-		// no trimming, so a configured ContextLimit is the only budget.
-		if config.ContextLimit > 0 {
-			return config.ContextLimit
-		}
-		return 0
-	}
-	if budget > 0 && config.ContextLimit > 0 && config.ContextLimit < budget {
-		budget = config.ContextLimit
-	}
-	return budget
+	return config.ContextLimit
 }
 
 func trimTarget(config Config) int {
@@ -104,9 +86,8 @@ func trimTarget(config Config) int {
 }
 
 // trimFloor is the do-nothing floor: below it the context is small enough
-// and nothing is ever compressed — not even by /trimctx auto. It is
-// MaxTokens/2 when the max-token setting is set, else the 20000-token
-// default floor.
+// and nothing is ever compressed — not even by /trimctx auto. It is half
+// the trim budget (ContextLimit), else the 20000-token default floor.
 func trimFloor(config Config) int {
 	if budget := trimBudget(config); budget > 0 {
 		return budget / 2
@@ -121,11 +102,11 @@ func trimFloor(config Config) int {
 //
 //  1. The newest safePairs (5) user/assistant pairs are always protected —
 //     that lives in trimContext, not here.
-//  2. size >= MaxTokens → compress (to the MaxTokens budget).
+//  2. size >= budget (ContextLimit) → compress (to the budget).
 //  3. Mid tool-call loop (foundAndExecToolCall) a burst is allowed: the
-//     allowance doubles to 2× MaxTokens (CtxOverSizeAllowed) — a backend
+//     allowance doubles to 2× the budget (CtxOverSizeAllowed) — a backend
 //     cut-off (truncated) overrides the burst allowance.
-//  4. size < trimFloor (MaxTokens/2, or 20000 by default) → do nothing,
+//  4. size < trimFloor (budget/2, or 20000 by default) → do nothing,
 //     regardless of the other rules. Rule 4 has the final say: a context
 //     that small is never worth compressing.
 func shouldTrim(config Config, estTokens int, foundAndExecToolCall, truncated bool) bool {
@@ -182,7 +163,9 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 	// We also detect and handle various failure modes (stall, cutoff, thinking loops) and nudge the model to continue or change its approach by crafting a user message that tells it to continue or change its thinking.
 	for {
 		var _trimContext = func() {
-			fmt.Fprintf(os.Stderr, "📊 Context size: ~%d tokens (compress at budget: %d). Start triming context ... ", estimateTokens(workingMsgs), trimBudget(config))
+			// Report the budget from the single knob: ContextLimit (/ctx set).
+			fmt.Fprintf(os.Stderr, "📊 Context size: ~%d tokens (compress at budget: %d). Start triming context ... ",
+				estimateTokens(workingMsgs), trimBudget(config))
 			workingMsgs = trimContext(ctx, config, workingMsgs)
 			fmt.Fprintln(os.Stderr, "done")
 		}

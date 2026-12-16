@@ -1070,7 +1070,6 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 		fmt.Fprintln(os.Stderr, "  /top-k <int>                  - Set top-k	for the model (0.0-1.0). 0 will use default from server. Saved to .aigdotenv")
 		fmt.Fprintln(os.Stderr, "  /min-p <float>                - Set min-p for the model (0.0-1.0). 0 will use default from server. Saved to .aigdotenv")
 		fmt.Fprintln(os.Stderr, "  /effort <level>                 - Thinking level sent as reasoning_effort: none, low, medium, high, xhigh or max (aliases: minimal->low, extra->xhigh). If the endpoint rejects xhigh/max, reset with 'default' which omits the field so the server uses its own default. Saved to .aigdotenv as REASONING_EFFORT")
-		fmt.Fprintln(os.Stderr, "  /maxtoken <N>                 - Set max tokens in payload.")
 		fmt.Fprintln(os.Stderr, "  /trimctx <idx|range>          - Remove messages at index or range (e.g. 3-5, -1--3)")
 		fmt.Fprintln(os.Stderr, "  /autonudgedisabled <on|off>   - Disable the auto nudge feature")
 		fmt.Fprintln(os.Stderr, "  /configdir dir://<newdir>     - Switch config directory (.aigdotenv and .aig/). If run from from start add prefix dir:// so we dont treat the / as next command. eg. aig /n /configdir dir:///home/user/aig1 /repl - Within a session it is not required. ~ will be expanded into home dir")
@@ -1517,32 +1516,6 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 		}
 
 		fmt.Fprintf(os.Stderr, "✅ Config directory switched to: %s\n", homeDir)
-	case "/maxtoken":
-		if arg == "" {
-			fmt.Fprintln(os.Stderr, "Usage: /maxtoken <int>")
-			return
-		}
-		if maxtok, err := strconv.Atoi(arg); err != nil {
-			fmt.Fprintf(os.Stderr, "Can not parse int: %s\n", err.Error())
-			return
-		} else {
-			config.MaxTokens = maxtok
-			os.Setenv("MAX_TOKENS", arg)
-			// MaxTokens governs the compression budget, so the tool-burst
-			// ceiling (2× by default) must be re-derived — otherwise a
-			// MaxTokens-only config keeps the stale/zero allowance and the
-			// burst never applies.
-			config.CtxOverSizeAllowed = deriveCtxOverSize(*config, ctxOversizeFactor())
-			// Report the effective trim budget, not raw MaxTokens: with
-			// CONTEXT_LIMIT set below MaxTokens the budget is CONTEXT_LIMIT,
-			// so printing MaxTokens made the ceiling look derived from the
-			// wrong number (e.g. 2×90000 vs the real 2×40000).
-			fmt.Fprintf(os.Stderr, "Maxtokens set to: %d (trim budget: %d, burst ceiling: %d)\n",
-				config.MaxTokens, trimBudget(*config), config.CtxOverSizeAllowed)
-			if !nonInteractive {
-				saveConfig()
-			}
-		}
 	case "/autonudgedisabled":
 		if arg == "" {
 			fmt.Fprintln(os.Stderr, "Usage: /autonudgedisabled <on|off>")

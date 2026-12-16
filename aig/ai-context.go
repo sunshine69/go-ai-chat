@@ -176,10 +176,9 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 	system, rest := splitSystemHead(msgs)
 
 	// Target size to reach — the same budget shouldTrim decided on:
-	// MaxTokens (tightened by ContextLimit when set), so the compressed
-	// context lands at most AT the /maxtoken setting. If no budget is
-	// configured (reactive trim after a truncation), aim for ~60% of the
-	// current size.
+	// ContextLimit (the /ctx set setting), so the compressed context lands
+	// at most AT that limit. If no budget is configured (reactive trim after
+	// a truncation), aim for ~60% of the current size.
 	target := trimTarget(cfg)
 	if target <= 0 {
 		target = contextSize(msgs) * 3 / 5

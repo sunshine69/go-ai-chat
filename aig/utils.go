@@ -483,13 +483,10 @@ func saveConfig() {
 		envVars["SUMMARY_MODEL_URL"] = config.SummaryModelUrl
 		changed = true
 	}
-	if config.MaxTokens != noCompressionSentinel {
-		envVars["MAX_TOKENS"] = fmt.Sprintf("%v", config.MaxTokens)
-		changed = true
-	} else if _, exists := envVars["MAX_TOKENS"]; exists {
-		// 999999 = "no compression" — persist it so the setting survives a
-		// restart, then treat it as no budget on load (trimBudget).
-		envVars["MAX_TOKENS"] = strconv.Itoa(noCompressionSentinel)
+	// MAX_TOKENS is no longer persisted: CONTEXT_LIMIT (/ctx set) is the only
+	// knob. Drop any legacy line so the dotenv stays single-source.
+	if _, exists := envVars["MAX_TOKENS"]; exists {
+		delete(envVars, "MAX_TOKENS")
 		changed = true
 	}
 	// Sampling params: persisted so they survive a restart. 0 means "server
@@ -635,7 +632,7 @@ func loadConfig() *Config {
 		BlockedTools:        os.Getenv("BLOCKED_TOOLS"),
 		Debug:               os.Getenv("DEBUG") == "on",
 		DebugLevel:          os.Getenv("DEBUG_LEVEL"),
-		MaxTokens:           50000,
+		MaxTokens:           0, // payload cap; derived from CONTEXT_LIMIT below
 		MaxRepeatPattern:    10,
 		AutoNudgeDisabled:   os.Getenv("AUTONUDGE_DISABLED") == "on",
 		StallTimeout:        u.Must(time.ParseDuration("45s")),
@@ -673,6 +670,9 @@ func loadConfig() *Config {
 		c.Model = "qwen3.6"
 	}
 
+	// (MaxTokens budget derivation moved below the .aigdotenv load — see
+	// after the parse loop, since ContextLimit is read there.)
+
 	if strings.Contains(c.BaseURL, "localhost:11434") || strings.Contains(c.BaseURL, "localhost:4333") {
 		if c.Model == "" {
 			c.Model = "llama3"
@@ -705,13 +705,23 @@ func loadConfig() *Config {
 						c.ContextLimit = n
 					}
 				}
-				if key == "MAX_TOKENS" {
-					if n, err := strconv.Atoi(val); err == nil {
-						c.MaxTokens = n
+				// MAX_TOKENS is no longer a user setting — the payload cap
+				// follows CONTEXT_LIMIT (see below). Legacy lines are ignored.
+				if key == "CTX_OVERSIZE" {
+					if f, err := strconv.ParseFloat(val, 64); err == nil && f > 0 {
+						ctxOversizeFactor = f
 					}
 				}
 			}
 		}
+	}
+
+	// MaxTokens is only the API payload's output cap; it always follows the
+	// single ContextLimit setting (/ctx set). A legacy MAX_TOKENS line in the
+	// dotenv is ignored — CONTEXT_LIMIT is the one knob.
+	c.MaxTokens = c.ContextLimit
+	if c.MaxTokens <= 0 {
+		c.MaxTokens = 50000
 	}
 
 	// Burst allowance: must be derived AFTER the .aigdotenv load above.
@@ -743,9 +753,8 @@ func ctxOversizeFactor() float64 {
 
 // deriveCtxOverSize computes the tool-burst ceiling — the largest estimated
 // context allowed while the model is mid tool-call loop, without trimming.
-// It is derived from the compression budget (the /maxtoken setting, tightened
-// by ContextLimit when set) so a MaxTokens-only config gets the same 2×
-// allowance as a ContextLimit-only one.
+// It is derived from the compression budget (ContextLimit, the /ctx set
+// setting) so the allowance always follows the configured limit.
 func deriveCtxOverSize(c Config, factor float64) int {
 	base := trimBudget(c)
 	if base <= 0 {

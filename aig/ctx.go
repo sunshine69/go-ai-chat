@@ -21,7 +21,7 @@ import (
 //	  view [idx]     print one message in full (no idx shows idx 0)
 //	  delete <idx>   remove a message from the conversation
 //	  edit [idx]     open $EDITOR on a message and save the result back
-//	  set <N>        set the context token limit (replaces bare /ctx <N>)
+//	  set <N>        set the context token limit (the single budget knob)
 //	  off            disable the context limit
 //	  sum            print the per-message context summary table
 //	  (nothing)      show the limit and current usage
@@ -80,8 +80,10 @@ func ctxShowStatus(history []Message) {
 	if config.ContextLimit == 0 {
 		fmt.Fprintln(os.Stderr, "ℹ️  Context trimming disabled. Use /ctx set <tokens> to enable (e.g. /ctx set 6000).")
 	} else {
-		fmt.Fprintf(os.Stderr, "ℹ️  Context limit: %d tokens (~%d chars). Current usage: ~%d tokens.\n",
-			config.ContextLimit, config.ContextLimit*4, estimateTokens(history))
+		// The trim budget IS the configured limit now (ContextLimit is the
+		// single knob), shown for parity with the trim messages.
+		fmt.Fprintf(os.Stderr, "ℹ️  Context limit: %d tokens (~%d chars), trim budget: %d tokens. Current usage: ~%d tokens.\n",
+			config.ContextLimit, config.ContextLimit*4, trimBudget(*config), estimateTokens(history))
 	}
 	if pins := ctxPinnedList(history); pins != "" {
 		fmt.Fprintf(os.Stderr, "📌 Pinned messages: %s\n", pins)
@@ -160,8 +162,7 @@ func ctxPreview(m Message) string {
 	return text
 }
 
-// ctxSetLimit handles "/ctx set <N>": the context token limit (replaces the
-// classic bare "/ctx <N>").
+// ctxSetLimit handles "/ctx set <N>": the single context token limit knob.
 func ctxSetLimit(args string, nonInteractive bool) {
 	if args == "" {
 		fmt.Fprintln(os.Stderr, "Usage: /ctx set <tokens> (min 500), e.g. /ctx set 6000")

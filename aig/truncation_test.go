@@ -182,17 +182,17 @@ func TestShouldTrimBudgets(t *testing.T) {
 		truncated bool
 		want      bool
 	}{
-		{"maxtokens: under floor", Config{MaxTokens: 4000}, 1999, false, false, false},
-		{"maxtokens: at budget", Config{MaxTokens: 4000}, 4000, false, false, true},
-		{"maxtokens: stricter ctx limit tightens", Config{MaxTokens: 4000, ContextLimit: 1000}, 1000, false, false, true},
-		{"maxtokens: burst under ceiling", Config{MaxTokens: 4000, CtxOverSizeAllowed: 8000}, 7000, true, false, false},
-		{"maxtokens: burst past ceiling", Config{MaxTokens: 4000, CtxOverSizeAllowed: 8000}, 8500, true, false, true},
-		{"maxtokens: truncation overrides burst, over budget", Config{MaxTokens: 4000, CtxOverSizeAllowed: 8000}, 4500, true, true, true},
-		{"maxtokens: truncation under budget stays put", Config{MaxTokens: 4000, CtxOverSizeAllowed: 8000}, 2500, true, true, false},
+		{"ctx: under floor", Config{ContextLimit: 4000}, 1999, false, false, false},
+		{"ctx: at budget", Config{ContextLimit: 4000}, 4000, false, false, true},
+		{"ctx: stricter ctx limit tightens", Config{ContextLimit: 1000}, 1000, false, false, true},
+		{"ctx: burst under ceiling", Config{ContextLimit: 4000, CtxOverSizeAllowed: 8000}, 7000, true, false, false},
+		{"ctx: burst past ceiling", Config{ContextLimit: 4000, CtxOverSizeAllowed: 8000}, 8500, true, false, true},
+		{"ctx: truncation overrides burst, over budget", Config{ContextLimit: 4000, CtxOverSizeAllowed: 8000}, 4500, true, true, true},
+		{"ctx: truncation under budget stays put", Config{ContextLimit: 4000, CtxOverSizeAllowed: 8000}, 2500, true, true, false},
 		// The floor (20000 tokens) only applies with no MaxTokens setting,
 		// so the ContextLimit/ceiling rows below stay above it.
-		{"no maxtokens: under floor", Config{ContextLimit: 500}, 5000, false, false, false},
-		{"no maxtokens: above floor under limit", Config{ContextLimit: 50000}, 25000, false, false, false},
+		{"ctx: under floor", Config{ContextLimit: 500}, 200, false, false, false},
+		{"ctx: above floor under limit", Config{ContextLimit: 50000}, 25000, false, false, false},
 		{"no maxtokens: above floor over limit", Config{ContextLimit: 50000}, 50000, false, false, true},
 		{"burst relaxes to ceiling", Config{ContextLimit: 30000, CtxOverSizeAllowed: 90000}, 40000, true, false, false},
 		{"burst past ceiling", Config{ContextLimit: 30000, CtxOverSizeAllowed: 90000}, 95000, true, false, true},
