@@ -168,40 +168,28 @@ func TestTrimSafeZoneSurvivesToolChatterTail(t *testing.T) {
 // shouldTrim budget rules
 // ---------------------------------------------------------------------------
 
-// Rule 2: size >= MaxTokens compresses (ContextLimit only tightens the
-// budget). Rule 3: mid tool-call the burst allowance (CtxOverSizeAllowed,
-// 2× the budget by default) lifts the trigger. Rule 4: below the floor
-// (MaxTokens/2, or 20000 by default) nothing is ever trimmed — not even
-// with a truncation signal.
+// Rule 1: size >= budget (ContextLimit) compresses. Rule 2: mid tool-call
+// the burst allowance is 2× the budget. No limit configured → no trim.
 func TestShouldTrimBudgets(t *testing.T) {
 	tests := []struct {
-		name      string
-		cfg       Config
-		est       int
-		burst     bool
-		truncated bool
-		want      bool
+		name  string
+		cfg   Config
+		est   int
+		burst bool
+		want  bool
 	}{
-		{"ctx: under floor", Config{ContextLimit: 4000}, 1999, false, false, false},
-		{"ctx: at budget", Config{ContextLimit: 4000}, 4000, false, false, true},
-		{"ctx: stricter ctx limit tightens", Config{ContextLimit: 1000}, 1000, false, false, true},
-		{"ctx: burst under ceiling", Config{ContextLimit: 4000, CtxOverSizeAllowed: 8000}, 7000, true, false, false},
-		{"ctx: burst past ceiling", Config{ContextLimit: 4000, CtxOverSizeAllowed: 8000}, 8500, true, false, true},
-		{"ctx: truncation overrides burst, over budget", Config{ContextLimit: 4000, CtxOverSizeAllowed: 8000}, 4500, true, true, true},
-		{"ctx: truncation under budget stays put", Config{ContextLimit: 4000, CtxOverSizeAllowed: 8000}, 2500, true, true, false},
-		// The floor (20000 tokens) only applies with no MaxTokens setting,
-		// so the ContextLimit/ceiling rows below stay above it.
-		{"ctx: under floor", Config{ContextLimit: 500}, 200, false, false, false},
-		{"ctx: above floor under limit", Config{ContextLimit: 50000}, 25000, false, false, false},
-		{"no maxtokens: above floor over limit", Config{ContextLimit: 50000}, 50000, false, false, true},
-		{"burst relaxes to ceiling", Config{ContextLimit: 30000, CtxOverSizeAllowed: 90000}, 40000, true, false, false},
-		{"burst past ceiling", Config{ContextLimit: 30000, CtxOverSizeAllowed: 90000}, 95000, true, false, true},
-		{"truncation overrides burst allowance", Config{ContextLimit: 30000, CtxOverSizeAllowed: 90000}, 50000, true, true, true},
-		{"truncation under limit: small cutoff not trimmed", Config{ContextLimit: 50000}, 25000, false, true, false},
-		{"nothing configured above floor", Config{}, 25000, false, false, true},
+		{"under budget", Config{ContextLimit: 4000}, 1999, false, false},
+		{"at budget", Config{ContextLimit: 4000}, 4000, false, true},
+		{"over budget", Config{ContextLimit: 4000}, 4500, false, true},
+		{"tool burst under 2x ceiling", Config{ContextLimit: 4000}, 7000, true, false},
+		{"tool burst at 2x ceiling", Config{ContextLimit: 4000}, 8000, true, true},
+		{"tool burst past 2x ceiling", Config{ContextLimit: 4000}, 8500, true, true},
+		{"large limit, under it", Config{ContextLimit: 50000}, 25000, false, false},
+		{"no limit configured", Config{}, 25000, false, false},
+		{"no limit configured, mid tool-call", Config{}, 100000, true, false},
 	}
 	for _, tt := range tests {
-		if got := shouldTrim(tt.cfg, tt.est, tt.burst, tt.truncated); got != tt.want {
+		if got := shouldTrim(tt.cfg, tt.est, tt.burst); got != tt.want {
 			t.Errorf("%s: shouldTrim=%t want %t", tt.name, got, tt.want)
 		}
 	}

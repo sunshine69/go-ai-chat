@@ -86,9 +86,6 @@ func estimateTokens(msgs []Message) int {
 }
 
 const (
-	// defaultCompressFloorTokens: with no max-token setting configured, a
-	// context estimated below this size is never auto-compressed.
-	defaultCompressFloorTokens = 20000
 	// keepHead: first N non-system messages preserved verbatim — the original
 	// user request, so the task itself is never summarised away.
 	keepHead = 1

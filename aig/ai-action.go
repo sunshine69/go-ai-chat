@@ -31,9 +31,7 @@ func errMalformedToolCall(reason string) error {
 	return fmt.Errorf("MALFORMED TOOL CALL: %s", reason)
 }
 
-// lastRequestWasTruncated feeds the proactive reactive-trim check at the top
-// of the askAI loop for the ContextLimit == 0 case.
-var lastRequestWasTruncated bool
+
 
 // dropLeadingToolMsgs drops leading tool-result messages whose matching
 // assistant tool_call message was not preserved (e.g. it was summarised
@@ -65,81 +63,45 @@ func dropLeadingToolMsgs(msgs []Message) []Message {
 // not print the same orphan warning once per dropped unit.
 var trimQuietOrphanWarnings bool
 
-// noCompressionSentinel is the legacy MAX_TOKENS value that meant
-// "compression off". /maxtoken is gone — /ctx off disables trimming — so the
-// constant is kept only so old dotenv MAX_TOKENS lines parse harmlessly.
-const noCompressionSentinel = 999999
-
-// trimBudget returns the compression budget for a config: the largest
-// estimated context size that may sit in the working history before the next
-// request compresses. ContextLimit (the single /ctx set setting) governs it;
-// 0 means "no budget" (trimming disabled).
+// trimBudget returns the compression budget: the largest estimated context
+// size that may sit in the working history before the next request compresses.
+// ContextLimit (the single /ctx set setting) is the budget; 0 means
+// trimming disabled (/ctx off).
 func trimBudget(config Config) int {
 	return config.ContextLimit
 }
 
+// trimTarget is the size trimContext compresses to: the budget when one is
+// configured. With no budget the caller never proactively trims; only the
+// reactive backend-overflow path can reach trimContext, and it aims for
+// ~60% of the current size (see trimContext).
 func trimTarget(config Config) int {
-	if b := trimBudget(config); b > 0 {
-		return b
-	}
-	return config.ContextLimit // may be 0 → trimContext's 60% fallback
-}
-
-// trimFloor is the do-nothing floor: below it the context is small enough
-// and nothing is ever compressed — not even by /trimctx auto. It is half
-// the trim budget (ContextLimit), else the 20000-token default floor.
-func trimFloor(config Config) int {
-	if budget := trimBudget(config); budget > 0 {
-		return budget / 2
-	}
-	return defaultCompressFloorTokens
+	return config.ContextLimit
 }
 
 // shouldTrim decides whether the context is compressed before the next
-// request. The check runs at the top of every turn — after the previous turn
-// appended its assistant reply and tool results — so growth is caught as soon
-// as it crosses the limit. The four rules, in precedence order:
+// request. Two rules:
 //
-//  1. The newest safePairs (5) user/assistant pairs are always protected —
-//     that lives in trimContext, not here.
-//  2. size >= budget (ContextLimit) → compress (to the budget).
-//  3. Mid tool-call loop (foundAndExecToolCall) a burst is allowed: the
-//     allowance doubles to 2× the budget (CtxOverSizeAllowed) — a backend
-//     cut-off (truncated) overrides the burst allowance.
-//  4. size < trimFloor (budget/2, or 20000 by default) → do nothing,
-//     regardless of the other rules. Rule 4 has the final say: a context
-//     that small is never worth compressing.
-func shouldTrim(config Config, estTokens int, foundAndExecToolCall, truncated bool) bool {
-	// Rule 4: below the floor the context is small — leave it alone.
-	if estTokens < trimFloor(config) {
-		return false
-	}
+//  1. Mid tool-call loop (foundAndExecToolCall): the context may burst up to
+//     2× the budget before compressing — the model is allowed to carry
+//     complete tool results within one turn.
+//  2. Otherwise (start of a turn / between turns): size >= budget
+//     (ContextLimit) → compress to the budget.
+//
+// ContextLimit == 0 disables proactive trimming entirely (/ctx off). The
+// newest safePairs (5) user/assistant pairs are always protected — that
+// guarantee lives in trimContext, not here.
+func shouldTrim(config Config, estTokens int, foundAndExecToolCall bool) bool {
 	budget := trimBudget(config)
-	if budget > 0 {
-		if foundAndExecToolCall && !truncated {
-			// Rule 3: within a tool-call turn, allow the burst up to 2× the
-			// budget before compressing.
-			ceiling := config.CtxOverSizeAllowed
-			if ceiling <= budget {
-				ceiling = 2 * budget
-			}
-			return estTokens >= ceiling
-		}
-		// Rule 2: at or over the budget, compress.
-		return estTokens >= budget
+	if budget <= 0 {
+		return false // trimming disabled
 	}
-	if config.ContextLimit > 0 {
-		if foundAndExecToolCall && !truncated {
-			ceiling := config.CtxOverSizeAllowed
-			if ceiling <= config.ContextLimit {
-				ceiling = 2 * config.ContextLimit
-			}
-			return estTokens >= ceiling
-		}
-		return estTokens >= config.ContextLimit
+	ceiling := budget
+	if foundAndExecToolCall {
+		// Burst allowance within one tool-call turn: up to 2× the budget.
+		ceiling = 2 * budget
 	}
-	// Nothing configured, above the floor: trim to keep the request sane.
-	return true
+	return estTokens >= ceiling
 }
 
 // askAI — streams the response; if MCP is active, injects tools and handles
@@ -171,34 +133,17 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 		}
 		currentEstToken := contextSize(workingMsgs)
 
-		// Reactive trim when no limit is configured: the backend told us the
-		// previous request overflowed, so compress before sending again.
-		// The floor still applies (rule 4): a context below trimFloor is
-		// small, so the cut-off was an output max_tokens limit, not a
-		// context overflow — leave it alone.
-		if config.ContextLimit <= 0 && lastRequestWasTruncated && currentEstToken >= trimFloor(config) {
-			lastRequestWasTruncated = false
-			fmt.Fprintf(os.Stderr, "📊 Backend reported overflow: ~%d tokens (no limit set). Trimming context... ", currentEstToken)
-			workingMsgs = trimContext(ctx, config, workingMsgs)
-			fmt.Fprintln(os.Stderr, "done")
-		} else {
-			lastRequestWasTruncated = false
-		}
-
-		if shouldTrim(config, currentEstToken, foundAndExecToolCall, lastRequestWasTruncated) {
+		// Proactive trim: at the budget (or the 2× burst ceiling mid
+		// tool-call). With ContextLimit == 0 proactive trimming is off;
+		// backend-reported overflow is still handled reactively below.
+		if shouldTrim(config, currentEstToken, foundAndExecToolCall) {
 			_trimContext()
-			// The overflow signal is spent: trimming once is enough.
-			lastRequestWasTruncated = false
 		}
 		// Timestamp each AI model turn so the user can see how long each
 		// round-trip took (thinking → response → tool execution → response).
 		log.Printf("━━━ AI turn start ━━━")
 
 		content, thinking, toolCalls, err := streamOnce(ctx, config, workingMsgs, false)
-		if err == nil {
-			// This request fit, so the reactive overflow signal is spent.
-			lastRequestWasTruncated = false
-		}
 
 		// If streamOnce failed with a recoverable error (nudge-loop, cutoff…)
 		// we still want a final timestamp on the last turn it produced.
@@ -275,11 +220,9 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 					}
 					trimRetries++
 					fmt.Fprintln(os.Stderr, "\n> 🔁 [System Nudge]: Stream stalled mid-generation due to context nearly full — reconnecting and resuming...")
-					// Remember the overflow so the check at the top of the loop
-					// compresses again on the next iteration (this is what
-					// lastRequestWasTruncated was declared for — it was never
-					// assigned, so that branch never ran).
-					lastRequestWasTruncated = true
+					// The backend reported overflow: compress and retry. The
+					// trim below runs unconditionally on this signal — the
+					// proactive budget check does not apply here.
 					_trimContext()
 					remindAiFunc("Your context size is nearly full causing instability. Carefull when reading large files or thinking for too long. Need more action. Continue.")
 					continue

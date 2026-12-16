@@ -20,8 +20,7 @@ type Config struct {
 	DebugLevel          string
 	MCPPermissions      map[string]string
 	ShowThinking        bool
-	ContextLimit        int    // max estimated tokens before trimming; 0 = disabled
-	CtxOverSizeAllowed  int    // Within one tool-call turn, ctx may reach that number before trimming. If not set it is 2 * the compression budget (MaxTokens, tightened by ContextLimit). The burst lets the AI carry complete tool results during one turn.
+	ContextLimit        int    // max estimated tokens before trimming; 0 = disabled. Mid tool-call the burst ceiling is 2× this budget.
 	BlockedTools        string // coma sep of tools name we dont want AI to see and use
 	AllowedTools        string // coma sep of regex patterns; when non-empty, ONLY matching tools are visible to the AI (from -allowed-tools)
 	MaxTokens           int

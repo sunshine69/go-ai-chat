@@ -663,10 +663,6 @@ func loadConfig() *Config {
 		}
 	}
 
-	ctxOversizeFactor := ctxOversizeDefault
-	if f, err := strconv.ParseFloat(u.Getenv("CTX_OVERSIZE", "2"), 32); err == nil && f > 0 {
-		ctxOversizeFactor = f
-	}
 
 	if c.BaseURL == "" {
 		c.BaseURL = "https://api.openai.com/v1/chat/completions"
@@ -710,13 +706,6 @@ func loadConfig() *Config {
 						c.ContextLimit = n
 					}
 				}
-				// MAX_TOKENS is no longer a user setting — the payload cap
-				// follows CONTEXT_LIMIT (see below). Legacy lines are ignored.
-				if key == "CTX_OVERSIZE" {
-					if f, err := strconv.ParseFloat(val, 64); err == nil && f > 0 {
-						ctxOversizeFactor = f
-					}
-				}
 			}
 		}
 	}
@@ -729,46 +718,7 @@ func loadConfig() *Config {
 		c.MaxTokens = 50000
 	}
 
-	// Burst allowance: must be derived AFTER the .aigdotenv load above.
-	// Previously it was computed before, so it was always 0 and the "burst
-	// within one turn" allowance never worked.
-	c.CtxOverSizeAllowed = deriveCtxOverSize(c, ctxOversizeFactor)
-	// Report as a multiplier, not a raw float: "%f" printed "2.000000" which
-	// read like a token count (a 2-million context) rather than a 2× burst
-	// allowance. Show the budget it was derived from too.
-	fmt.Fprintf(os.Stderr, "[INFO] ctx burst ceiling: %.2fx trim budget (%d) = %d tokens\n",
-		ctxOversizeFactor, trimBudget(c), c.CtxOverSizeAllowed)
-
 	return &c
-}
-
-// ctxOversizeDefault is the default burst multiplier: the context may reach
-// 2× the compression budget within one turn (CTZ_OVERSIZE overrides).
-const ctxOversizeDefault = 2.0
-
-// ctxOversizeFactor reads the configured burst multiplier from CTX_OVERSIZE
-// (persisted via os.Setenv when the session changes, read fresh so a running
-// process picks it up). Falls back to the default on garbage input.
-func ctxOversizeFactor() float64 {
-	if f, err := strconv.ParseFloat(os.Getenv("CTX_OVERSIZE"), 64); err == nil && f > 0 {
-		return f
-	}
-	return ctxOversizeDefault
-}
-
-// deriveCtxOverSize computes the tool-burst ceiling — the largest estimated
-// context allowed while the model is mid tool-call loop, without trimming.
-// It is derived from the compression budget (ContextLimit, the /ctx set
-// setting) so the allowance always follows the configured limit.
-func deriveCtxOverSize(c Config, factor float64) int {
-	base := trimBudget(c)
-	if base <= 0 {
-		base = c.ContextLimit
-	}
-	if base <= 0 {
-		return 0
-	}
-	return int(factor * float64(base))
 }
 
 // Handle buggy llama-server not to populate tool call with Qwen model

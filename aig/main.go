@@ -303,7 +303,7 @@ func handleNonInteractive(config *Config) (runmode string) {
 				Content:  ans,
 				Thinking: thinking,
 			})
-			if shouldTrim(*config, contextSize(history), false, false) {
+			if shouldTrim(*config, contextSize(history), false) {
 				fmt.Fprintf(os.Stderr, "📊 History ~%d tokens over budget %d — compressing…\n",
 					contextSize(history), trimBudget(*config))
 				history = trimContext(ctx, *config, history)
@@ -456,7 +456,7 @@ func runREPLWithShell(history *[]Message, shell *readline.Shell, histFile string
 		// End-of-turn compression: askAI trims only its own working copy, so the
 		// final answer it just appended can push the persisted history past the
 		// limit and it would be saved oversized. Check after every turn.
-		if shouldTrim(*config, contextSize(*history), false, false) {
+		if shouldTrim(*config, contextSize(*history), false) {
 			fmt.Fprintf(os.Stderr, "📊 History ~%d tokens over budget %d — compressing…\n",
 				contextSize(*history), trimBudget(*config))
 			*history = trimContext(ctx, *config, *history)
@@ -666,12 +666,13 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 			return
 		}
 		if arg == "auto" {
-			// Rule 4: below the floor (MaxTokens/2, or 20000 by default) the
-			// context is small enough — auto mode does nothing. Use an explicit
-			// index/range if you really want to cut.
+			// Auto mode compresses only when the context is at the budget
+			// (ContextLimit) — the same threshold the automatic trim uses.
+			// Below it, use an explicit index/range if you want to cut.
 			size := contextSize(*history)
-			if size < trimFloor(*config) {
-				fmt.Fprintf(os.Stderr, "ℹ️  Context ~%d tokens is under the compression floor (%d) — /trimctx auto did nothing. Use /trimctx <range> to cut manually.\n", size, trimFloor(*config))
+			budget := trimBudget(*config)
+			if budget <= 0 || size < budget {
+				fmt.Fprintf(os.Stderr, "ℹ️  Context ~%d tokens is under the budget (%d) — /trimctx auto did nothing. Use /trimctx <range> to cut manually.\n", size, budget)
 				return
 			}
 			*history = trimContext(context.TODO(), *config, *history)
@@ -1685,7 +1686,7 @@ func runREPLFallback(history *[]Message) {
 			Content:  ans,
 			Thinking: thinking,
 		})
-		if shouldTrim(*config, contextSize(*history), false, false) {
+		if shouldTrim(*config, contextSize(*history), false) {
 			fmt.Fprintf(os.Stderr, "📊 History ~%d tokens over budget %d — compressing…\n",
 				contextSize(*history), trimBudget(*config))
 			*history = trimContext(ctx, *config, *history)

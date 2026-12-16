@@ -48,85 +48,34 @@ func TestContextSizeCountsThinking(t *testing.T) {
 }
 
 func TestShouldTrim(t *testing.T) {
-	// The four rules: size >= MaxTokens compresses; mid tool-call the burst
-	// allowance doubles it (CtxOverSizeAllowed, default 2×); below
-	// MaxTokens/2 (the floor, 20000 by default) nothing happens at all.
+	// Two rules: size >= budget (ContextLimit) compresses; mid tool-call the
+	// burst allowance is 2× the budget. ContextLimit == 0 disables trimming.
 	cfg := Config{ContextLimit: 8000}
 	cases := []struct {
 		name  string
 		est   int
 		tools bool
-		trunc bool
 		want  bool
 	}{
-		{"under floor", 1000, true, true, false},
-		{"above floor, under budget", 4500, false, false, false},
-		{"at budget", 8000, false, false, true},
-		{"over budget", 9000, false, false, true},
-		{"truncated mid-burst under ceiling", 8500, true, true, true},
-		{"tool burst under ceiling", 8500, true, false, false},
-		{"tool burst at ceiling", 16000, true, false, true},
+		{"tiny", 1000, false, false},
+		{"under budget", 4500, false, false},
+		{"at budget", 8000, false, true},
+		{"over budget", 9000, false, true},
+		{"tool burst under 2x ceiling", 8500, true, false},
+		{"tool burst at 2x ceiling", 16000, true, true},
 	}
 	for _, c := range cases {
-		if got := shouldTrim(cfg, c.est, c.tools, c.trunc); got != c.want {
+		if got := shouldTrim(cfg, c.est, c.tools); got != c.want {
 			t.Errorf("%s: got %v want %v", c.name, got, c.want)
 		}
 	}
 
-	// ContextLimit set: the single budget rule — the
-	// trigger is size >= ContextLimit, not half of it.
-	cfg = Config{ContextLimit: 50000}
-	if shouldTrim(cfg, 24999, false, false) {
-		t.Error("under the floor: shouldTrim returned true")
+	// No context limit configured: proactive trimming is disabled entirely.
+	if shouldTrim(Config{}, 100000, false) {
+		t.Error("no context limit: shouldTrim returned true")
 	}
-	if shouldTrim(cfg, 49999, false, false) {
-		t.Error("under max tokens: shouldTrim returned true")
-	}
-	if !shouldTrim(cfg, 50000, false, false) {
-		t.Error("at max tokens: shouldTrim returned false")
-	}
-	if !shouldTrim(cfg, 60000, false, false) {
-		t.Error("over max tokens: shouldTrim returned false")
-	}
-
-	// Mid tool-call burst: the allowance doubles to CtxOverSizeAllowed (2× the
-	// budget by default), so 90000 under a 100000 ceiling must NOT compress —
-	// the model is allowed to carry full tool results through a burst.
-	cfg = Config{ContextLimit: 50000, CtxOverSizeAllowed: 100000}
-	if shouldTrim(cfg, 90000, true, false) {
-		t.Error("tool burst under the ceiling: shouldTrim returned true")
-	}
-	if !shouldTrim(cfg, 110000, true, false) {
-		t.Error("tool burst past the ceiling: shouldTrim returned false")
-	}
-	// A backend cut-off overrides the burst allowance: the plain rule 2
-	// trigger is size >= ContextLimit, so 40000 must NOT compress but 60000 must.
-	if shouldTrim(cfg, 40000, true, true) {
-		t.Error("truncated mid-burst under the budget: shouldTrim returned true")
-	}
-	if !shouldTrim(cfg, 60000, true, true) {
-		t.Error("truncated over the budget: shouldTrim returned false")
-	}
-
-	// No context limit: nothing is trimmed below the 20000 floor.
-	if shouldTrim(Config{}, 19999, false, false) {
-		t.Error("no context limit, under floor: shouldTrim returned true")
-	}
-	if !shouldTrim(Config{}, 20000, false, false) {
-		t.Error("no context limit, at floor: shouldTrim returned false")
-	}
-	if shouldTrim(Config{}, 5000, true, true) {
-		t.Error("no context limit, under floor despite truncation: shouldTrim returned true")
-	}
-
-	// No max tokens but an explicit context limit: the limit still applies,
-	// once the floor is cleared.
-	cfg = Config{ContextLimit: 30000, CtxOverSizeAllowed: 60000}
-	if !shouldTrim(cfg, 31000, false, false) {
-		t.Error("over context limit past the floor: shouldTrim returned false")
-	}
-	if shouldTrim(cfg, 20000, false, false) {
-		t.Error("under context limit: shouldTrim returned true")
+	if shouldTrim(Config{}, 100000, true) {
+		t.Error("no context limit, mid tool-call: shouldTrim returned true")
 	}
 }
 

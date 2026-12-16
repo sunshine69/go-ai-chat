@@ -50,7 +50,6 @@ func handleCtxCommand(text string, history *[]Message, nonInteractive bool) {
 		ctxShowStatus(*history)
 	case "off":
 		config.ContextLimit = 0
-		config.CtxOverSizeAllowed = 0
 		if !nonInteractive {
 			saveConfig()
 		}
@@ -174,14 +173,11 @@ func ctxSetLimit(args string, nonInteractive bool) {
 		return
 	}
 	config.ContextLimit = n
-	// Re-derive the tool-burst ceiling: ContextLimit participates in the
-	// budget, so the allowance must follow it.
-	config.CtxOverSizeAllowed = deriveCtxOverSize(*config, ctxOversizeFactor())
 	if !nonInteractive {
 		saveConfig()
 	}
-	fmt.Fprintf(os.Stderr, "✅ Context limit set to %d tokens (burst ceiling: %d). Current usage: ~%d tokens.\n",
-		n, config.CtxOverSizeAllowed, estimateTokensFromHistory())
+	fmt.Fprintf(os.Stderr, "✅ Context limit set to %d tokens (burst ceiling mid tool-call: %d). Current usage: ~%d tokens.\n",
+		n, 2*n, estimateTokensFromHistory())
 }
 
 // estimateTokensFromHistory is a tiny helper so ctxSetLimit can report the

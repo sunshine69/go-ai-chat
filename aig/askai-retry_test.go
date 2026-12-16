@@ -51,9 +51,6 @@ func TestAskAIBoundedProgressOnPersistentStreamError(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	old := lastRequestWasTruncated
-	lastRequestWasTruncated = false
-	defer func() { lastRequestWasTruncated = old }()
 
 	cfg := Config{BaseURL: srv.URL, Model: "m", MaxTokens: 100, MaxRepeatPattern: 10,
 		StallTimeout: 5 * time.Second, Timeout: 60 * time.Second}
@@ -130,11 +127,8 @@ func TestAskAIReactiveTrimReachesHalfLimit(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	old := lastRequestWasTruncated
-	lastRequestWasTruncated = false
-	defer func() { lastRequestWasTruncated = old }()
 
-	cfg := Config{BaseURL: srv.URL, Model: "m", ContextLimit: 4000, MaxTokens: 8000, CtxOverSizeAllowed: 9000,
+	cfg := Config{BaseURL: srv.URL, Model: "m", ContextLimit: 4000, MaxTokens: 8000, 
 		MaxRepeatPattern: 10, StallTimeout: 5}
 	content, _, _, err := askAI(t.Context(), cfg, msgs, false)
 	if err != nil {
