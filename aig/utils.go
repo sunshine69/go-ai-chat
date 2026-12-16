@@ -431,6 +431,11 @@ func saveConfig() {
 	if config.APIKey != "" {
 		envVars["OPENAI_API_KEY"] = config.APIKey
 		changed = true
+	} else if _, exists := envVars["OPENAI_API_KEY"]; exists {
+		// The key was cleared (e.g. via /apikey clear) — drop the stale line so
+		// the dotenv stays single-source.
+		delete(envVars, "OPENAI_API_KEY")
+		changed = true
 	}
 	if config.Timeout != 45*time.Minute {
 		envVars["TIMEOUT"] = config.Timeout.String()

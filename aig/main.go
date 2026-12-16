@@ -1042,6 +1042,7 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 		fmt.Fprintln(os.Stderr, "  /msurl <model-summary-URL>    - Switch the api endpoint for summary model. If empty the global one will be used")
 		fmt.Fprintln(os.Stderr, "  /msto <number-in-secs>        - Set model summary timeout (e.g., 300 - which 300 secs)")
 		fmt.Fprintln(os.Stderr, "  /url <url>                    - Switch API URL (http:// is prepended if protocol is missing)")
+		fmt.Fprintln(os.Stderr, "  /apikey <key>               - Set the API key used for requests. Saved to .aigdotenv as OPENAI_API_KEY ('clear' to remove)")
 		fmt.Fprintln(os.Stderr, "  /timeout or /t <dur>          - Set request timeout (e.g., 30s, 5m, 1h)")
 		fmt.Fprintln(os.Stderr, "  /exit or /q                   - Exit REPL")
 		fmt.Fprintln(os.Stderr, "  /use <name>                   - Switch to an existing context")
@@ -1332,6 +1333,27 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 			config.BaseURL = firstPart + url.Path
 		}
 		fmt.Fprintf(os.Stderr, "URL switched to: %s\n", arg)
+
+	case "/apikey", "/key":
+		if arg == "" {
+			cur := config.APIKey
+			if cur == "" {
+				cur = "(not set)"
+			} else if len(cur) > 8 {
+				cur = cur[:4] + "..." + cur[len(cur)-4:]
+			}
+			fmt.Fprintf(os.Stderr, "Usage: /apikey <key>. Use 'clear' to remove it. Current value: %s\n", cur)
+			return
+		}
+		if arg == "clear" || arg == "off" || arg == "none" {
+			config.APIKey = ""
+			persistConfigParam("OPENAI_API_KEY", "", nonInteractive)
+			fmt.Fprintln(os.Stderr, "✅ API key cleared")
+			return
+		}
+		config.APIKey = arg
+		persistConfigParam("OPENAI_API_KEY", arg, nonInteractive)
+		fmt.Fprintln(os.Stderr, "✅ API key saved and will be used for API requests")
 
 	// Sampling params are saved to .aigdotenv, so they persist across restarts.
 	// 0 means "don't send the field, let the server use its default".
