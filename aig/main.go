@@ -35,13 +35,20 @@ func extractInlineFiles(text string) (cleanText string, fileParts []ContentPart)
 	for _, w := range words {
 		if strings.HasPrefix(w, "file://") {
 			path := strings.TrimPrefix(w, "file://")
-			parts, err := processFile(path)
+			paths, err := resolveInlinePath(path)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "⚠️  Could not load file %s: %v\n", path, err)
 				kept = append(kept, w)
 			} else {
-				fmt.Fprintf(os.Stderr, "📎 Loaded inline file: %s\n", path)
-				fileParts = append(fileParts, parts...)
+				for _, p := range paths {
+					parts, err := processFile(p)
+					if err != nil {
+						fmt.Fprintf(os.Stderr, "⚠️  Could not load file %s: %v\n", p, err)
+						continue
+					}
+					fmt.Fprintf(os.Stderr, "📎 Loaded inline file: %s\n", p)
+					fileParts = append(fileParts, parts...)
+				}
 			}
 		} else {
 			kept = append(kept, w)
@@ -189,7 +196,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "AI Chat CLI - REPL Mode")
 		fmt.Fprintln(os.Stderr, "Commands: /new, /add <file>, /r <cmd>, /exit, /history, /m <model>, /url <url> /list, /del <context>, /use <context>, /timeout <dur>, /mcp <spec>, /mcpfunc <func-name> <perm>")
 		fmt.Fprintln(os.Stderr, "Use ↑/↓ to navigate history; Ctrl-R to search; type /h to see all.")
-		fmt.Fprintln(os.Stderr, "Inline file attachment: include file://<path> anywhere in your message.")
+		fmt.Fprintln(os.Stderr, "Inline file attachment: include file://<path> anywhere in your message. <path> may be a Go regexp pattern matching multiple files (first 10 used).")
 		fmt.Fprintln(os.Stderr, "----------------------------------------")
 		if historyLoaded {
 			fmt.Fprintf(os.Stderr, "Loaded %d messages from previous session.\n", len(history)/2)
@@ -1079,7 +1086,7 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 		fmt.Fprintf(os.Stderr, "Curl mode: using curl http://localhost:%d as base for these below cmds\n", statServerPort)
 		fmt.Fprintln(os.Stderr, "  currently only reporting stats")
 		fmt.Fprintln(os.Stderr, "Inline file attachment:")
-		fmt.Fprintln(os.Stderr, "  Include file://<path> anywhere in your message to attach a file inline.")
+		fmt.Fprintln(os.Stderr, "  Include file://<path> anywhere in your message to attach a file inline. <path> can also be a Go regexp pattern (e.g. file://*.go or file://aidocs/\\d+\\.md) which expands to the first 10 matching files.")
 		fmt.Fprintln(os.Stderr, "  Example: Summarise this file:/home/user/notes.txt please")
 
 	case "/save":

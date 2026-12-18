@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -120,6 +121,59 @@ type FileProcessor interface {
 	Process(path string) ([]ContentPart, error)
 }
 
+// inlineGlobLimit caps how many files a regex file:// pattern may expand to.
+const inlineGlobLimit = 10
+
+// resolveInlinePath expands a file:// token into a list of concrete file paths.
+//
+// It first tries <path> as a plain file. If that fails, <path> is treated as a
+// Go regexp pattern matched against entries of a directory: the directory is
+// the path part of <path> (defaulting to the current working directory when
+// absent), and the last path element is compiled as a regexp. Entries whose
+// names match are collected (sorted) and returned, capped at inlineGlobLimit.
+func resolveInlinePath(path string) ([]string, error) {
+	if fi, err := os.Stat(path); err == nil && !fi.IsDir() {
+		return []string{path}, nil
+	}
+
+	var dir, pattern string
+	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
+		// path is a directory: match every entry inside it.
+		dir, pattern = path, "."
+	} else {
+		dir, pattern = filepath.Split(filepath.Clean(path))
+		if dir == "" {
+			dir = "."
+		}
+	}
+
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, fmt.Errorf("not a valid file path nor a regexp pattern: %w", err)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read directory %q: %w", dir, err)
+	}
+
+	var matches []string
+	for _, e := range entries {
+		if re.MatchString(e.Name()) {
+			matches = append(matches, filepath.Join(dir, e.Name()))
+		}
+	}
+	if len(matches) == 0 {
+		return nil, fmt.Errorf("no files matched pattern %q", path)
+	}
+	sort.Strings(matches)
+
+	if len(matches) > inlineGlobLimit {
+		fmt.Fprintf(os.Stderr, "⚠️  Pattern %s matched %d files; only the first %d will be loaded.\n", path, len(matches), inlineGlobLimit)
+		matches = matches[:inlineGlobLimit]
+	}
+	return matches, nil
+}
 // processFile always returns []ContentPart now.
 func processFile(path string) ([]ContentPart, error) {
 	return getFileProcessor(path).Process(path)
