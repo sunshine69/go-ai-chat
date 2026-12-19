@@ -22,6 +22,7 @@ import (
 var (
 	errContextExceeded = errors.New("CONTEXT SIZE EXCEEDED") // backend rejected the prompt as too big
 	errOutputTruncated = errors.New("OUTPUT TRUNCATED")      // backend ran out of context mid-generation
+	errStreamCutoff    = errors.New("STREAM CUTOFF DETECTED") // stream produced nothing usable / died mid-flight
 )
 
 // errMalformedToolCall builds the "MALFORMED TOOL CALL" error with a concrete
@@ -190,8 +191,29 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 				errClass = "ENDPOINT PARSE ERROR"
 			} else if errors.Is(err, errUnsupportedToolCall) {
 				errClass = "UNSUPPORTED TOOL CALL"
+			} else if errors.Is(err, errStreamCutoff) {
+				// streamOnce tags its empty-stream cutoff with the sentinel.
+				// Without this arm the error fell through to default: and the
+				// turn died with "Error: STREAM CUTOFF DETECTED" instead of
+				// reaching the nudge-and-continue case below.
+				errClass = "STREAM CUTOFF DETECTED"
 			}
 			errMsg := err.Error()
+			// Fallback: some streamOnce failure classes are returned as plain
+			// fmt.Errorf text ("AI HAS BECOME MENTAL") with no sentinel. Map
+			// them by message so they still reach their retry cases.
+			if errClass == "" {
+				switch {
+				case strings.Contains(errMsg, "STREAM CUTOFF DETECTED"):
+					errClass = "STREAM CUTOFF DETECTED"
+				case strings.Contains(errMsg, "AI HAS BECOME MENTAL"):
+					errClass = "AI HAS BECOME MENTAL"
+				case strings.Contains(errMsg, "AI HAS STUCK LOOP"):
+					errClass = "AI HAS STUCK LOOP"
+				case strings.HasPrefix(errMsg, "MALFORMED TOOL CALL"):
+					errClass = "MALFORMED TOOL CALL"
+				}
+			}
 			// "Stream stalled mid-generation" covers transport-level deaths
 			// (sudden EOF, connection reset) in addition to the watchdog's
 			// errStreamStalled: bytes simply stopped arriving. It shares the
@@ -962,7 +984,19 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 				}
 			}
 		}
-		return fullContent.String(), thinkingContent.String(), toolCalls, fmt.Errorf("STREAM CUTOFF DETECTED")
+		// If the backend explicitly said finish_reason "length", this cutoff
+		// is a context/output cap, not a mystery: route it to the trim path
+		// (errOutputTruncated) instead of the generic cutoff class. Without
+		// this, a truncated stream killed the whole turn at askAI's
+		// classification step before the nudge case could ever run.
+		if serverOutputTruncated {
+			fmt.Fprintln(os.Stderr, "\n> 📊 [Watchdog] Empty stream ended with finish_reason=length — flagging for context trim")
+			return fullContent.String(), thinkingContent.String(), toolCalls, errOutputTruncated
+		}
+		// Tag with the sentinel so askAI's errors.Is classification recognizes
+		// it; a bare fmt.Errorf fell through to the default arm and ended the
+		// turn with "Error: STREAM CUTOFF DETECTED" instead of nudging.
+		return fullContent.String(), thinkingContent.String(), toolCalls, fmt.Errorf("%w: stream ended with no content, text, or usable tool call", errStreamCutoff)
 	}
 	if errDetectMalformToolCall != nil && len(toolCalls) == 0 {
 		// Carry the concrete reasons in the error text so the askAI nudge can
