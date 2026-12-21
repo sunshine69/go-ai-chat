@@ -24,9 +24,23 @@ type Config struct {
 	BlockedTools        string // coma sep of tools name we dont want AI to see and use
 	AllowedTools        string // coma sep of regex patterns; when non-empty, ONLY matching tools are visible to the AI (from -allowed-tools)
 	MaxTokens           int
-	MaxRepeatPattern    int
-	AutoNudgeDisabled   bool
-	StallTimeout        time.Duration
+	// MaxContextTokens is the endpoint's real context window size (llama-server
+	// -c / n_ctx). Used by the offload flow to size the rebuilt window
+	// (target = maxctx/2) and the summary token cap; 0 means unknown, in which
+	// case the ContextLimit budget is used as the window proxy. Loaded from
+	// MAX_CONTEXT_TOKENS in .aigdotenv.
+	MaxContextTokens  int
+	MaxRepeatPattern  int
+	AutoNudgeDisabled bool
+	StallTimeout      time.Duration
+	// OffloadContext, when on, replaces the in-band context compression with
+	// "offload in memory + restart the window": at the budget the model is asked
+	// to summarize the whole conversation via the internal save_context_summary
+	// tool, the summary is kept in memory and injected into the rebuilt context,
+	// which is reset to the system head + the summary + the last few turns.
+	// Toggled with /offload <on|off> and saved under OFFLOAD_CONTEXT. Trigger is
+	// the same ContextLimit knob as everything else.
+	OffloadContext bool
 	// Sampling params are sent in the request body only when > 0; 0 means the
 	// field is omitted so the server uses its own default. Set at runtime with
 	// /temp, /top-p, /top-k, /min-p and saved to .aigdotenv under the env keys

@@ -174,6 +174,7 @@ func resolveInlinePath(path string) ([]string, error) {
 	}
 	return matches, nil
 }
+
 // processFile always returns []ContentPart now.
 func processFile(path string) ([]ContentPart, error) {
 	return getFileProcessor(path).Process(path)
@@ -534,6 +535,13 @@ func saveConfig() {
 		delete(envVars, "AUTONUDGE_DISABLED")
 		changed = true
 	}
+	if config.OffloadContext {
+		envVars["OFFLOAD_CONTEXT"] = "on"
+		changed = true
+	} else if _, exists := envVars["OFFLOAD_CONTEXT"]; exists {
+		delete(envVars, "OFFLOAD_CONTEXT")
+		changed = true
+	}
 	if config.SummaryModel != "" {
 		envVars["SUMMARY_MODEL"] = config.SummaryModel
 		changed = true
@@ -694,6 +702,7 @@ func loadConfig() *Config {
 		MaxTokens:           0, // payload cap; derived from CONTEXT_LIMIT below
 		MaxRepeatPattern:    10,
 		AutoNudgeDisabled:   os.Getenv("AUTONUDGE_DISABLED") == "on",
+		OffloadContext:      os.Getenv("OFFLOAD_CONTEXT") == "on",
 		StallTimeout:        u.Must(time.ParseDuration("45s")),
 		Temperature:         envFloat("TEMPERATURE"),
 		TopP:                envFloat("TOP_P"),
@@ -716,7 +725,6 @@ func loadConfig() *Config {
 			c.Timeout = time.Duration(seconds) * time.Second
 		}
 	}
-
 
 	if c.BaseURL == "" {
 		c.BaseURL = "https://api.openai.com/v1/chat/completions"
@@ -758,6 +766,11 @@ func loadConfig() *Config {
 				if key == "CONTEXT_LIMIT" {
 					if n, err := strconv.Atoi(val); err == nil {
 						c.ContextLimit = n
+					}
+				}
+				if key == "MAX_CONTEXT_TOKENS" {
+					if n, err := strconv.Atoi(val); err == nil && n > 0 {
+						c.MaxContextTokens = n
 					}
 				}
 			}

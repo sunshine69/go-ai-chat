@@ -46,14 +46,14 @@ func TestRepairTruncatedJSONSeveredString(t *testing.T) {
 
 func TestRepairTruncatedJSONStructures(t *testing.T) {
 	cases := []struct{ in, want string }{
-		{`{"a":`, `{"a":`},                    // truncated key → collapses to {}
-		{`{"a"`, `{"a"`},                      // dangling key → {}
-		{`{"a":1,`, `{"a":1}`},                // trailing comma dropped
-		{`[1,2,`, `[1,2]`},                    // array trailing comma
-		{`"hello wor`, `"hello wor"`},          // plain string cut
-		{`"a\"b`, `"a\"b"`},                    // dangling escape dropped
+		{`{"a":`, `{"a":`},                      // truncated key → collapses to {}
+		{`{"a"`, `{"a"`},                        // dangling key → {}
+		{`{"a":1,`, `{"a":1}`},                  // trailing comma dropped
+		{`[1,2,`, `[1,2]`},                      // array trailing comma
+		{`"hello wor`, `"hello wor"`},           // plain string cut
+		{`"a\"b`, `"a\"b"`},                     // dangling escape dropped
 		{`{"a":[1,{"b":2`, `{"a":[1,{"b":2}]}`}, // nested containers closed
-		{`{"a":tru`, `{"a":true}`},            // partial literal dropped
+		{`{"a":tru`, `{"a":true}`},              // partial literal dropped
 	}
 	for _, c := range cases {
 		got := repairTruncatedJSON(c.in)

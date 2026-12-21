@@ -203,6 +203,9 @@ Session, config and diagnostics:
                                ~ expands to the home directory
   /jwt-secret <secret>         set the MCP auth secret inside a session
   /autonudgedisabled <on|off>  disable/enable the auto-nudge feature
+  /offload <on|off>            context offload mode: at the budget, summarize
+                               the conversation in memory and restart the
+                               window (system head + summary + last turns)
   /debug <0|1|2|on|off>        enable/disable debug and set the debug level
   /exit , /q                   exit the REPL (Ctrl+D also works)
   Ctrl+C                       cancels the in-flight request; does NOT quit`)

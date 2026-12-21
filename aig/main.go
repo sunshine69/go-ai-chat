@@ -310,10 +310,16 @@ func handleNonInteractive(config *Config) (runmode string) {
 				Content:  ans,
 				Thinking: thinking,
 			})
-			if shouldTrim(*config, contextSize(history), false) {
+			// Decide on the window askAI actually sent (l_history): when it
+			// offloaded mid-turn the rebuilt window is already inside it and
+			// must not be compressed a second time. Same rule as the other
+			// REPL sites.
+			if shouldTrim(*config, contextSize(l_history), false) {
 				fmt.Fprintf(os.Stderr, "📊 History ~%d tokens over budget %d — compressing…\n",
-					contextSize(history), trimBudget(*config))
-				history = trimContext(ctx, *config, history)
+					contextSize(l_history), trimBudget(*config))
+				history = trimContext(ctx, *config, l_history)
+			} else {
+				history = l_history
 			}
 
 		default:
@@ -463,10 +469,15 @@ func runREPLWithShell(history *[]Message, shell *readline.Shell, histFile string
 		// End-of-turn compression: askAI trims only its own working copy, so the
 		// final answer it just appended can push the persisted history past the
 		// limit and it would be saved oversized. Check after every turn.
-		if shouldTrim(*config, contextSize(*history), false) {
+		// The window askAI actually sent (l_history) is the truth — when it
+		// offloaded mid-turn the rebuilt window is already inside it, and
+		// re-running compression on the appended copy would summarize twice.
+		if shouldTrim(*config, contextSize(l_history), false) {
 			fmt.Fprintf(os.Stderr, "📊 History ~%d tokens over budget %d — compressing…\n",
-				contextSize(*history), trimBudget(*config))
-			*history = trimContext(ctx, *config, *history)
+				contextSize(l_history), trimBudget(*config))
+			*history = trimContext(ctx, *config, l_history)
+		} else {
+			*history = l_history
 		}
 
 		if err := saveHistory(); err != nil {
@@ -773,7 +784,14 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 				blockString = parts[3]
 			}
 			config.BlockedTools = blockString
-			activeMCP.refreshTools()
+			// Guard the nil case: /mcpfunc x block before any /mcp connect
+			// used to panic on the nil activeMCP receiver. The blocked list
+			// is still stored and applied on the next connect.
+			if activeMCP != nil {
+				if err := activeMCP.refreshTools(); err != nil {
+					fmt.Fprintf(os.Stderr, "⚠️  Blocked list set, but refresh failed: %v\n", err)
+				}
+			}
 		default:
 			config.MCPPermissions[toolName] = perm
 		}
@@ -1081,6 +1099,9 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 		fmt.Fprintln(os.Stderr, "  /effort <level>                 - Thinking level sent as reasoning_effort: none, low, medium, high, xhigh or max (aliases: minimal->low, extra->xhigh). If the endpoint rejects xhigh/max, reset with 'default' which omits the field so the server uses its own default. Saved to .aigdotenv as REASONING_EFFORT")
 		fmt.Fprintln(os.Stderr, "  /trimctx <idx|range>          - Remove messages at index or range (e.g. 3-5, -1--3)")
 		fmt.Fprintln(os.Stderr, "  /autonudgedisabled <on|off>   - Disable the auto nudge feature")
+		fmt.Fprintln(os.Stderr, "  /offload <on|off>             - Context offload: at the budget, ask the model to")
+		fmt.Fprintln(os.Stderr, "                                  summarize in-place (no extra prefill), keep the")
+		fmt.Fprintln(os.Stderr, "                                  summary in memory and restart the window under maxctx/2.")
 		fmt.Fprintln(os.Stderr, "  /configdir dir://<newdir>     - Switch config directory (.aigdotenv and .aig/). If run from from start add prefix dir:// so we dont treat the / as next command. eg. aig /n /configdir dir:///home/user/aig1 /repl - Within a session it is not required. ~ will be expanded into home dir")
 		fmt.Fprintln(os.Stderr)
 		fmt.Fprintf(os.Stderr, "Curl mode: using curl http://localhost:%d as base for these below cmds\n", statServerPort)
@@ -1563,6 +1584,36 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 			saveConfig()
 		}
 
+	case "/offload":
+		if arg == "" {
+			state := "off"
+			if config.OffloadContext {
+				state = "on"
+			}
+			fmt.Fprintf(os.Stderr, "Context offload is %s. Usage: /offload <on|off>\n", state)
+			fmt.Fprintln(os.Stderr, "  on  — at the context budget, append a short summarize instruction to the")
+			fmt.Fprintln(os.Stderr, "        LIVE context (keeps the llama.cpp prefix cache — no extra prefill),")
+			fmt.Fprintln(os.Stderr, "        keep the summary in memory and restart the window (system head +")
+			fmt.Fprintln(os.Stderr, "        summary + last turns, capped at maxctx/2). The normal in-band")
+			fmt.Fprintln(os.Stderr, "        compress-middle path is not run while offload is on.")
+			fmt.Fprintln(os.Stderr, "  off — use the default in-band context compression.")
+			return
+		}
+		switch strings.ToLower(arg) {
+		case "on":
+			config.OffloadContext = true
+			fmt.Fprintln(os.Stderr, "✅ Context offload ON — at the budget the context will be summarized to a file and the window restarted.")
+		case "off":
+			config.OffloadContext = false
+			fmt.Fprintln(os.Stderr, "✅ Context offload OFF — using in-band compression.")
+		default:
+			fmt.Fprintf(os.Stderr, "Usage: /offload <on|off> (got %q)\n", arg)
+			return
+		}
+		if !nonInteractive {
+			saveConfig()
+		}
+
 	case "/unload":
 		if arg == "" {
 			fmt.Fprintln(os.Stderr, "Usage: /unload <model-name> - Unload a model from the backend")
@@ -1693,10 +1744,14 @@ func runREPLFallback(history *[]Message) {
 			Content:  ans,
 			Thinking: thinking,
 		})
-		if shouldTrim(*config, contextSize(*history), false) {
+		// Same rule as the shell REPL: decide on the window askAI actually
+		// sent, so an offload rebuild inside askAI is not compressed twice.
+		if shouldTrim(*config, contextSize(l_history), false) {
 			fmt.Fprintf(os.Stderr, "📊 History ~%d tokens over budget %d — compressing…\n",
-				contextSize(*history), trimBudget(*config))
-			*history = trimContext(ctx, *config, *history)
+				contextSize(l_history), trimBudget(*config))
+			*history = trimContext(ctx, *config, l_history)
+		} else {
+			*history = l_history
 		}
 	}
 }

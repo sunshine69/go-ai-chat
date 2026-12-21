@@ -20,8 +20,8 @@ import (
 // Sentinel errors for context overflow. askAI reacts to these by trimming
 // the context and retrying the request.
 var (
-	errContextExceeded = errors.New("CONTEXT SIZE EXCEEDED") // backend rejected the prompt as too big
-	errOutputTruncated = errors.New("OUTPUT TRUNCATED")      // backend ran out of context mid-generation
+	errContextExceeded = errors.New("CONTEXT SIZE EXCEEDED")  // backend rejected the prompt as too big
+	errOutputTruncated = errors.New("OUTPUT TRUNCATED")       // backend ran out of context mid-generation
 	errStreamCutoff    = errors.New("STREAM CUTOFF DETECTED") // stream produced nothing usable / died mid-flight
 )
 
@@ -31,8 +31,6 @@ var (
 func errMalformedToolCall(reason string) error {
 	return fmt.Errorf("MALFORMED TOOL CALL: %s", reason)
 }
-
-
 
 // dropLeadingToolMsgs drops leading tool-result messages whose matching
 // assistant tool_call message was not preserved (e.g. it was summarised
@@ -72,12 +70,18 @@ func trimBudget(config Config) int {
 	return config.ContextLimit
 }
 
-// trimTarget is the size trimContext compresses to: the budget when one is
-// configured. With no budget the caller never proactively trims; only the
-// reactive backend-overflow path can reach trimContext, and it aims for
-// ~60% of the current size (see trimContext).
+// trimTarget is the size trimContext compresses to. It is HALF the budget
+// (ContextLimit): the budget is the point at which compression STARTs, so
+// compressing all the way down TO the budget leaves no headroom — a single
+// large tool result or turn can re-blow the limit immediately after. With the
+// target at budget/2, compression always lands well under the max and the
+// next turns have room before the next trim fires.
+//
+// With no budget the caller never proactively trims; only the reactive
+// backend-overflow path can reach trimContext, and it aims for ~60% of the
+// current size (see trimContext).
 func trimTarget(config Config) int {
-	return config.ContextLimit
+	return config.ContextLimit / 2
 }
 
 // shouldTrim decides whether the context is compressed before the next
@@ -122,13 +126,21 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 	// instead of spinning forever.
 	retryBudget := 6
 	trimRetries := 0
+	// pendingOffloadInstruction is true between appending the [CONTEXT
+	// OFFLOAD] summarize instruction and the turn that answers it. When that
+	// turn ends with NO tool call (the model replied with text instead of
+	// calling save_context_summary), the no-tool-call exit forces the window
+	// rebuild from the text — otherwise the instruction would linger in the
+	// history and the next iteration would append ANOTHER one and resend the
+	// still over-budget context: the repeated-nudge infinite loop.
+	pendingOffloadInstruction := false
 	// Looping tools calls within 1 turn: if the model returns a tool_call, we execute it and feed the result back to the model until it returns a final answer (no tool calls).
 	// We also detect and handle various failure modes (stall, cutoff, thinking loops) and nudge the model to continue or change its approach by crafting a user message that tells it to continue or change its thinking.
 	for {
 		var _trimContext = func() {
 			// Report the budget from the single knob: ContextLimit (/ctx set).
-			fmt.Fprintf(os.Stderr, "📊 Context size: ~%d tokens (compress at budget: %d). Start triming context ... ",
-				estimateTokens(workingMsgs), trimBudget(config))
+			fmt.Fprintf(os.Stderr, "📊 Context size: ~%d tokens (compress at budget: %d, target: <%d). Start triming context ... ",
+				estimateTokens(workingMsgs), trimBudget(config), trimTarget(config))
 			workingMsgs = trimContext(ctx, config, workingMsgs)
 			fmt.Fprintln(os.Stderr, "done")
 		}
@@ -137,14 +149,64 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 		// Proactive trim: at the budget (or the 2× burst ceiling mid
 		// tool-call). With ContextLimit == 0 proactive trimming is off;
 		// backend-reported overflow is still handled reactively below.
-		if shouldTrim(config, currentEstToken, foundAndExecToolCall) {
+		if offloadArmed(config) {
+			// Offload mode REPLACES the in-band compression entirely. At the
+			// budget we do NOT run trimContext's summarize-the-middle path:
+			// instead we append the summarize instruction to the LIVE context
+			// and let this very turn answer with save_context_summary. The
+			// prompt grows by only a few tokens, so llama.cpp keeps its
+			// prefix cache — no first extra prefill just to produce a summary
+			// from a rewritten history. After the tool call lands,
+			// rebuildOffloadWindow swaps the whole conversation for the
+			// rebuilt window (system head + summary + last pairs, capped at
+			// half the budget) in place; the loop then continues and the
+			// rebuilt context is prefilled exactly ONCE, carrying the user's
+			// real (last) question — which survives the rebuild verbatim.
+			if currentEstToken >= trimBudget(config) {
+				// One instruction at a time: if an unanswered instruction
+				// already sits in the history (this loop re-entered with the
+				// context still over budget — the previous answer was text,
+				// the turn was interrupted, or the model ignored it), do NOT
+				// append a second one. Piled-up instructions are pure noise
+				// the model reads as "another summarize request" and may try
+				// to answer BOTH. Instead, force the rebuild NOW from whatever
+				// summary we have (captured tool argument, or the model's
+				// plain-text answer to the pending instruction) — the window
+				// shrinks and the loop continues with the real task.
+				if hasPendingOffloadInstruction(workingMsgs) {
+					fmt.Fprintf(os.Stderr, "📊 Offload mode: ~%d tokens ≥ budget %d — instruction already pending; rebuilding window in-place ...\n",
+						currentEstToken, trimBudget(config))
+					summary := lastOffloadAnswerText(workingMsgs)
+					workingMsgs = rebuildOffloadWindow(ctx, config, workingMsgs, summary)
+					continue
+				}
+				fmt.Fprintf(os.Stderr, "📊 Offload mode: ~%d tokens ≥ budget %d — asking the model to summarize in-place ...\n",
+					currentEstToken, trimBudget(config))
+				workingMsgs = append(workingMsgs, Message{Role: "user", Content: offloadInstruction(offloadSummaryBudget(config, workingMsgs))})
+				// Mark the instruction as pending so the no-tool-call exit
+				// below can FORCE the window rebuild. Without this, a model
+				// that answered the [CONTEXT OFFLOAD] instruction with plain
+				// text (no save_context_summary call) would just exit the
+				// turn; the next iteration would append ANOTHER instruction
+				// to the still over-budget history and resend it — the
+				// repeated-nudge infinite loop.
+				pendingOffloadInstruction = true
+			}
+		} else if shouldTrim(config, currentEstToken, foundAndExecToolCall) {
 			_trimContext()
 		}
 		// Timestamp each AI model turn so the user can see how long each
 		// round-trip took (thinking → response → tool execution → response).
 		log.Printf("━━━ AI turn start ━━━")
 
-		content, thinking, toolCalls, err := streamOnce(ctx, config, workingMsgs, false)
+		// The internal save_context_summary tool is ALWAYS advertised, whether
+		// offload is armed or not. Previously it was only advertised inside the
+		// dedicated offload sub-call, so on live turns the model saw the
+		// [CONTEXT OFFLOAD] instruction naming a tool that was not in its list
+		// and improvised with create_new_file. The tool-execution loop
+		// intercepts the call by name in every mode (armed → rebuild in place;
+		// disarmed → capture and return "ok: summary captured").
+		content, thinking, toolCalls, err := streamOnce(ctx, config, workingMsgs, false, offloadToolDef())
 
 		// If streamOnce failed with a recoverable error (nudge-loop, cutoff…)
 		// we still want a final timestamp on the last turn it produced.
@@ -212,6 +274,11 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 					errClass = "AI HAS STUCK LOOP"
 				case strings.HasPrefix(errMsg, "MALFORMED TOOL CALL"):
 					errClass = "MALFORMED TOOL CALL"
+				case strings.Contains(errMsg, "Cannot continue an assistant message that contains tool calls"):
+					// Dangling assistant tool-call turn (400): a history ends
+					// with an assistant tool_call message whose results are
+					// missing — repaired below via repairTailToolPairing.
+					errClass = "DANGLING TOOL CALL"
 				}
 			}
 			// "Stream stalled mid-generation" covers transport-level deaths
@@ -226,7 +293,12 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 			if isTransportDeath {
 				errClass = "AI STREAM STALLED"
 			}
-			needTrimCtx := (errors.Is(err, errContextExceeded) || errors.Is(err, errOutputTruncated))
+			needTrimCtx := (errors.Is(err, errContextExceeded) || errors.Is(err, errOutputTruncated) ||
+				// Belt-and-braces: even if a backend spells the overflow
+				// differently and streamOnce failed to tag it, the askAI
+				// loop must not resend the same oversized prompt.
+				strings.Contains(errMsg, "prompt is too long") ||
+				strings.Contains(errMsg, "context_length_exceeded"))
 			fmt.Fprintf(os.Stderr, "\n> ⚠️  [DEBUG] Stream error: %s - Need trim context: %t\n", errMsg, needTrimCtx)
 			// needTrimCtx = needTrimCtx || (strings.Contains(errMsg, "exceed_context_size") || strings.Contains(errMsg, "exceeds the available context size"))
 			if ctx.Err() == nil || needTrimCtx {
@@ -242,6 +314,31 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 					}
 					trimRetries++
 					fmt.Fprintln(os.Stderr, "\n> 🔁 [System Nudge]: Stream stalled mid-generation due to context nearly full — reconnecting and resuming...")
+					if offloadArmed(config) {
+						// Offload mode: the backend reported overflow even though
+						// the proactive budget check already ran the in-place
+						// summarization turn. Two ways the summary can be missing
+						// here: the model never called the internal tool (no
+						// capture), or — the common infinite-loop case — the
+						// model answered the [CONTEXT OFFLOAD] instruction with
+						// TEXT instead of a tool call, the no-tool-call exit
+						// returned the turn, the next loop iteration re-appended
+						// ANOTHER instruction, and the overflowed history just
+						// got sent again. Break the cycle: rebuild the window
+						// NOW from whatever summary we have — tool-captured
+						// copy, the failed turn's partial content, or the
+						// structured fallback inside rebuildOffloadWindow.
+						if capturedOffloadSummary == "" && strings.TrimSpace(content) != "" {
+							// The turn died before the assistant message was
+							// appended; the model's text summary is the best
+							// material we have — use it.
+							capturedOffloadSummary = content
+						}
+						fmt.Fprintf(os.Stderr, "📊 Offload mode: rebuilding context in-place (~%d tokens)... ", estimateTokens(workingMsgs))
+						workingMsgs = offloadContext(ctx, config, workingMsgs)
+						fmt.Fprintln(os.Stderr, "done")
+						continue
+					}
 					// The backend reported overflow: compress and retry. The
 					// trim below runs unconditionally on this signal — the
 					// proactive budget check does not apply here.
@@ -324,6 +421,29 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 					workingMsgs = repairToolCallsForEndpoint(workingMsgs)
 					remindAiFunc("continue. If completed replied with string 'Task completed'")
 					continue
+				case "DANGLING TOOL CALL":
+					// Dangling assistant tool-call turn: llama-server 400s with
+					// "Cannot continue an assistant message that contains tool
+					// calls." when a history ends (or resumes) with an assistant
+					// tool_call message whose results are missing. The offload
+					// rebuild used to produce exactly this — the live
+					// save_context_summary turn rode into the kept tail with its
+					// tool call unanswered. repairTailToolPairing strips the
+					// unanswered calls (keeping any text) and folds orphan tool
+					// results into user messages; nudge and resend.
+					fmt.Fprintln(os.Stderr, "\n> 🔁 [System Nudge]: Dangling assistant tool-call turn in history — repairing pairing and resending...")
+					before := fmt.Sprintf("%v", workingMsgs)
+					workingMsgs = repairTailToolPairing(workingMsgs)
+					if fmt.Sprintf("%v", workingMsgs) == before {
+						// Nothing repairable (e.g. the poison is the LAST
+						// assistant message and it carries text): truncate the
+						// trailing assistant turn so the resend is valid.
+						for len(workingMsgs) > 0 && workingMsgs[len(workingMsgs)-1].Role == "assistant" {
+							workingMsgs = workingMsgs[:len(workingMsgs)-1]
+						}
+					}
+					remindAiFunc("Your previous response ended mid tool-call and the tool results were lost. Continue the task from where you left off. If completed replied with string 'Task completed'")
+					continue
 				default:
 					fmt.Fprintf(os.Stderr, "\n> 🔁 [WARN] Does it match any of the case. errMsg: '%s'\n", errMsg)
 					finalizeTurn()
@@ -378,6 +498,29 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 		}
 		// No tool calls — we're done
 		if len(toolCalls) == 0 {
+			// Pending offload instruction, but the model answered with TEXT
+			// instead of calling save_context_summary. Exiting here would
+			// leave the instruction in the history: the next iteration would
+			// append ANOTHER one and resend the still over-budget context —
+			// the repeated-nudge loop. Force the window rebuild NOW: the
+			// model's text is its summary; rebuildOffloadWindow falls back
+			// to the deterministic structured summary if it's unusable.
+			if pendingOffloadInstruction && offloadArmed(config) {
+				pendingOffloadInstruction = false
+				// The model's text IS the summary when it skipped the tool.
+				// Thin replies ("ok", a single line) fall through to the
+				// deterministic structured fallback inside
+				// rebuildOffloadWindow instead of becoming the whole summary.
+				summary := ""
+				if len(strings.TrimSpace(content)) >= 40 {
+					summary = content
+				}
+				fmt.Fprintf(os.Stderr, "📊 Offload mode: model answered the instruction without the tool — rebuilding window in-place (~%d tokens)... ", estimateTokens(workingMsgs))
+				workingMsgs = rebuildOffloadWindow(ctx, config, workingMsgs, summary)
+				fmt.Fprintln(os.Stderr, "done")
+				continue
+			}
+			pendingOffloadInstruction = false
 			finalizeTurn()
 			// Trim trailing newlines from the response to avoid blank lines
 			content := strings.TrimRight(accumulatedContent.String(), "\n\r")
@@ -385,6 +528,7 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 			return content, thinking, workingMsgs, nil
 		} else {
 			foundAndExecToolCall = false // reset it here
+			pendingOffloadInstruction = false
 		}
 		// Append the assistant's tool-call turn
 		workingMsgs = append(workingMsgs, Message{
@@ -394,7 +538,89 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 		})
 
 		// Execute each tool call via MCP
+	toolLoop:
 		for _, tc := range toolCalls {
+			// The internal offload tool never goes through the MCP permission
+			// gate: it is built-in, runs entirely in-process, and writes only
+			// into the config dir. A model-set MCPPermissions entry (or a name
+			// matching an "ask"-class pattern) must not be able to block it —
+			// a denied save_context_summary would silently break the whole
+			// offload flow.
+			if tc.Function.Name == offloadToolName {
+				var args struct {
+					Path    string `json:"path"` // legacy; ignored — summary is in-memory only
+					Summary string `json:"summary"`
+				}
+				_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+				if strings.TrimSpace(args.Summary) != "" {
+					capturedOffloadSummary = args.Summary
+				}
+				// In-place offload: the model answered the injected summarize
+				// instruction with the tool right here in the live turn.
+				// Rebuild the window NOW (system head + summary + last pairs,
+				// capped at half the budget), then break straight back to the
+				// top of the loop — do NOT append the tool result or call the
+				// model again for a "final response". The rebuild wipes the
+				// tool turn anyway, so an extra model call there would just be
+				// a wasted round-trip. The rebuilt context is prefilled once
+				// and the model continues with its real task.
+				if offloadArmed(config) {
+					if capturedOffloadSummary == "" {
+						// Degenerate empty tool call (truncated args). Tell the
+						// model the capture failed so the loop continues with a
+						// valid tool result instead of rebuilding on nothing.
+						workingMsgs = append(workingMsgs, Message{
+							Role:       "tool",
+							ToolCallID: tc.ID,
+							Name:       tc.Function.Name,
+							Content:    "error: empty summary — call " + offloadToolName + " again with the full summary text",
+						})
+						continue
+					}
+					fmt.Fprintf(os.Stderr, "📊 Offload mode: rebuilding context in-place (~%d tokens)... ", estimateTokens(workingMsgs))
+					workingMsgs = rebuildOffloadWindow(ctx, config, workingMsgs, capturedOffloadSummary)
+					fmt.Fprintln(os.Stderr, "done")
+					// The capture is consumed by the rebuild; clear it so a
+					// later pickOffloadSummary in this turn cannot resurrect a
+					// stale summary.
+					capturedOffloadSummary = ""
+					foundAndExecToolCall = true
+					// Skip the tool-result append below (the rebuild wiped the
+					// tool turn anyway) and go straight back to the top of the
+					// loop.
+					break toolLoop
+				}
+				// Offload disarmed: the model summarized on its own initiative.
+				// Rebuild the window right here from the captured summary — the
+				// same in-place path the armed flow uses. Previously this just
+				// returned "ok: summary captured" and kept the assistant
+				// save_context_summary tool turn in the history: the next
+				// compression baked the (now-stale) summary into its transcript
+				// AND the re-sent context made the model repeat the tool call
+				// verbatim — the "Planning tool call (JSON): save_context_summary"
+				// loop seen after long turns.
+				if capturedOffloadSummary == "" {
+					capturedOffloadSummary = args.Summary
+				}
+				if strings.TrimSpace(capturedOffloadSummary) == "" {
+					// Degenerate empty call: valid tool result so the loop can
+					// continue instead of leaving a dangling call.
+					workingMsgs = append(workingMsgs, Message{
+						Role:       "tool",
+						ToolCallID: tc.ID,
+						Name:       tc.Function.Name,
+						Content:    "error: empty summary — call " + offloadToolName + " again with the full summary text",
+					})
+					continue
+				}
+				fmt.Fprintf(os.Stderr, "📊 Offload capture (disarmed): rebuilding context in-place (~%d tokens)... ", estimateTokens(workingMsgs))
+				workingMsgs = rebuildOffloadWindow(ctx, config, workingMsgs, capturedOffloadSummary)
+				capturedOffloadSummary = ""
+				foundAndExecToolCall = true
+				sessionStats.RecordToolCall(true)
+				break toolLoop
+			}
+
 			// --- 1. PREPARE ARGUMENT DISPLAY (Pretty Print) ---
 			var argsDisplay string
 			var argsMap map[string]interface{}
@@ -458,6 +684,9 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 					finalArgs = map[string]interface{}{}
 				}
 
+				// (The internal save_context_summary tool is intercepted at
+				// the top of the tool loop, before the permission gate — it
+				// never reaches this point.)
 				if activeMCP != nil {
 					toolResult, err = activeMCP.CallTool(tc.Function.Name, finalArgs)
 					if err != nil {
@@ -497,7 +726,7 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 // quiet suppresses console output and MCP tool injection — used by the
 // context-compression sub-call so a summary cannot hijack the tool loop or
 // spam the user's terminal mid-conversation.
-func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) (string, string, []ToolCall, error) {
+func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool, extraTools ...map[string]interface{}) (string, string, []ToolCall, error) {
 	globalStats.StreamStarted()
 	defer globalStats.StreamFinished()
 
@@ -540,14 +769,29 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 
 	// Inject MCP tools if connected.
 	// QUIET calls (e.g. the context-compression sub-call) must not get
-	// tools: a summarisation answer that turns into a tool call has nowhere
-	// to go and would silently fail the summary.
+	// MCP tools: a summarisation answer that turns into a tool call has
+	// nowhere to go and would silently fail the summary. Explicitly passed
+	// extraTools (e.g. the internal save_context_summary tool for an offload
+	// turn) are always advertised, even on a quiet call — that is exactly the
+	// one tool the offload sub-call needs.
+	var toolList []map[string]interface{}
 	if !quiet && activeMCP != nil && len(activeMCP.Tools()) > 0 {
 		visibleTools := parseAndFilterToolsRegex(activeMCP.Tools(), config.BlockedTools)
-		if len(visibleTools) > 0 {
-			reqBody["tools"] = ToOpenAITools(visibleTools)
-			reqBody["tool_choice"] = "auto"
-		}
+		toolList = append(toolList, ToOpenAITools(visibleTools)...)
+	}
+	toolList = append(toolList, extraTools...)
+	if len(toolList) > 0 {
+		reqBody["tools"] = toolList
+		reqBody["tool_choice"] = "auto"
+	}
+	// When the ONLY advertised tools are the internal offload tools (a
+	// summary sub-call — quiet plus extraTools, no MCP tools), force the
+	// backend to use the tool channel: llama-server then injects the tool
+	// grammar at generation time, so the model answers with a well-formed
+	// save_context_summary call instead of free-form text. With MCP tools in
+	// the mix "auto" stays, so live turns are unaffected.
+	if quiet && len(toolList) == len(extraTools) && len(extraTools) > 0 {
+		reqBody["tool_choice"] = "required"
 	}
 
 	jsonValue, _ := json.Marshal(reqBody)
@@ -575,7 +819,13 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 		errMsg := err.Error()
 		if err != nil && (strings.Contains(errMsg, "exceed_context_size") ||
 			strings.Contains(errMsg, "exceeds the available context size") ||
-			strings.Contains(errMsg, "request exceeds the context window")) {
+			strings.Contains(errMsg, "request exceeds the context window") ||
+			// OpenAI-style body used by other gateways ("prompt is too long:
+			// 96955 > 64000") — must be tagged too, or offloadContext's
+			// both-attempts-failed check never sees errContextExceeded and
+			// the overflow escapes to the generic retry loop.
+			strings.Contains(errMsg, "prompt is too long") ||
+			strings.Contains(errMsg, "context_length_exceeded")) {
 			return content, thinking, toolCalls, fmt.Errorf("%w: %s", errContextExceeded, err.Error())
 		}
 		// Tag the "server cannot parse tool-call arguments (JSON) in what we
@@ -693,7 +943,10 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 		}
 
 		line := strings.TrimSpace(scanner.Text())
-		if config.DebugLevel == "2" {
+		// Guard the file itself: DEBUG_LEVEL=2 can be set in a hand-edited
+		// .aigdotenv without DEBUG=on, leaving debugFile nil (main only
+		// opens it when config.Debug is true) — a nil deref panic here.
+		if config.DebugLevel == "2" && debugFile != nil {
 			debugFile.WriteString(line + "\n")
 			debugFile.Sync()
 		}
@@ -1011,6 +1264,28 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool) 
 		fmt.Fprintln(os.Stderr, "\n> 📊 [Watchdog] Output truncated by backend (context nearly full) — flagging for context trim")
 		return fullContent.String(), thinkingContent.String(), toolCalls, errOutputTruncated
 	}
+
+	// Summary-sub-call fallback: the backend ignored the forced tool channel
+	// and replied with plain text. Salvage the answer into a synthetic
+	// save_context_summary tool call so downstream capture (pickOffloadSummary
+	// / tryAISummary) sees one uniform primary path — the same tool-call
+	// mechanism everywhere, text only as the last resort. Any non-empty text
+	// answer from a quiet sub-call that advertises only the internal tools is
+	// the summary.
+	if quiet && len(toolCalls) == 0 && fullContent.Len() > 0 {
+		body := strings.TrimSpace(fullContent.String())
+		if i := strings.Index(body, "{"); i > 0 {
+			body = strings.TrimSpace(body[:i]) // drop anything after the JSON block
+		}
+		syn := ToolCall{Index: 0, ID: "offload-text-fallback", Type: "function"}
+		syn.Function.Name = offloadToolName
+		if argBytes, mErr := json.Marshal(map[string]string{"summary": body}); mErr == nil {
+			syn.Function.Arguments = string(argBytes)
+		}
+		fmt.Fprintln(os.Stderr, "📝 Summary sub-call answered with text — salvaged into a save_context_summary call")
+		return fullContent.String(), thinkingContent.String(), []ToolCall{syn}, nil
+	}
+
 	return fullContent.String(), thinkingContent.String(), toolCalls, nil
 }
 

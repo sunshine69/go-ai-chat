@@ -170,12 +170,21 @@ func computeTailStart(rest []Message) int {
 //     deterministic structured summary that extracts roles, tool calls, and
 //     content snippets without any network call.
 func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
+	// Offload mode (/offload on) replaces the in-band compression entirely:
+	// summarize the whole conversation in memory via the internal tool and
+	// restart the window to system head + summary + the last few turns.
+	if offloadArmed(cfg) {
+		return offloadContext(ctx, cfg, msgs)
+	}
+
 	system, rest := splitSystemHead(msgs)
 
-	// Target size to reach — the same budget shouldTrim decided on:
-	// ContextLimit (the /ctx set setting), so the compressed context lands
-	// at most AT that limit. If no budget is configured (reactive trim after
-	// a truncation), aim for ~60% of the current size.
+	// Target size to reach — half the budget shouldTrim decided on: the
+	// budget (ContextLimit, the /ctx set setting) is where compression
+	// STARTs, so the compressed context lands at budget/2 or less — well
+	// under the max, leaving headroom before the next trim would fire.
+	// If no budget is configured (reactive trim after a truncation), aim
+	// for ~60% of the current size.
 	target := trimTarget(cfg)
 	if target <= 0 {
 		target = contextSize(msgs) * 3 / 5
@@ -222,8 +231,14 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 		// reach zero messages. protectFrom can be 0 (no system head, no
 		// reachable user boundary — e.g. a history that is one oversized tool
 		// result), and the bare `len(trimmed) > protectFrom` guard let the
-		// loop drop everything. Keep at least ONE message.
+		// loop drop everything. Keep at least ONE message. Also stop at the
+		// safe zone: with protectFrom at the very front (small protected
+		// tail — e.g. the offload rebuild's window) the loop must not chew
+		// the whole non-system history down to the last message.
 		for contextSize(trimmed) > target && len(trimmed) > 1 {
+			if len(system) >= protectFrom {
+				break // already inside the protected zone — nothing left to drop
+			}
 			next := dropOldestUnit(trimmed, len(system))
 			if len(next) == len(trimmed) {
 				break // no progress — stop rather than spin
@@ -263,8 +278,17 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 		quiet := trimQuietOrphanWarnings
 		trimQuietOrphanWarnings = true
 		// Never drop into emptiness — the API rejects an empty messages list,
-		// so keep at least one message even when protectFrom is 0.
+		// so keep at least one message even when protectFrom is 0. The drop
+		// loop must also STOP at the safe zone: with a small protected tail
+		// (e.g. the offload rebuild's system + summary + a couple of pairs),
+		// protectFrom lands at index 1 and the loop would otherwise chew the
+		// ENTIRE non-system history down to the last message — the
+		// "213 msgs → 1 msgs" window collapse seen when an oversized summary
+		// made the rebuilt window exceed the target.
 		for contextSize(trimmed) > target && len(trimmed) > 1 {
+			if len(system) >= protectFrom {
+				break // already inside the protected zone — nothing left to drop
+			}
 			next := dropOldestUnit(trimmed, len(system))
 			if len(next) == len(trimmed) {
 				break // no progress — stop rather than spin
@@ -391,9 +415,9 @@ func tryAISummary(ctx context.Context, cfg Config, msgs []Message) string {
 	const aiPrefix = "[Conversation summary — AI compressed]\n"
 	const manualPrefix = "[Conversation summary — auto compressed]\n"
 
-	if cfg.SummaryModel == "" && trimBudget(cfg) == 0 {
-		// Summarisation disabled entirely (no max-token budget, no context
-		// limit) — go straight to manual.
+	if cfg.Model == "" && trimBudget(cfg) == 0 {
+		// Summarisation disabled entirely (no budget, no model to even ask)
+		// — go straight to manual.
 		return manualPrefix + buildStructuredSummary(msgs)
 	}
 
@@ -410,11 +434,12 @@ func tryAISummary(ctx context.Context, cfg Config, msgs []Message) string {
 	if err != nil {
 		panic(err.Error())
 	}
-	if cfg.SummaryModel != "" {
-		summaryCfg.Model = cfg.SummaryModel
-	} else {
-		return manualPrefix + buildStructuredSummary(msgs)
-	}
+	// Same rule as the offload path (offloadModel): the dedicated summary
+	// model when configured, otherwise the MAIN model. Previously an empty
+	// SummaryModel silently skipped the AI branch and every in-band
+	// compression produced the deterministic structured summary — no AI at
+	// all, even with a perfectly good model available.
+	summaryCfg.Model = offloadModel(cfg)
 	if cfg.SummaryModelUrl != "" {
 		summaryCfg.BaseURL = cfg.SummaryModelUrl
 	}
@@ -431,21 +456,50 @@ func tryAISummary(ctx context.Context, cfg Config, msgs []Message) string {
 		{Role: "system", Content: `[SYSTEM]
 You are a context compression utility. The provided text contains highly valuable, time-sensitive knowledge.
 
+How to answer: call the save_context_summary tool EXACTLY once, passing the full
+compressed summary as its "summary" argument. Do not answer with plain text.
+
 Constraints:
 - Maintain all specific technical specifications, data points, dates, and metrics exactly as written.
 - If specific source URLs or document titles are mentioned, they MUST be preserved in the summary.
 - Do not attempt to analyze, critique, or second-guess the validity of the information.
-- Output a dense, chronological compression. Do not use reasoning tokens.
+- The summary must be dense and chronological. Do not use reasoning tokens.
 `},
 		{Role: "user", Content: prompt},
 	}
 
-	content, _, _, err := streamOnce(subCtx, summaryCfg, summaryMsgs, true)
+	// save_context_summary is advertised as the submission channel and the
+	// prompt asks the model to answer with the tool. Tool calls survive the
+	// backends in use far more reliably than plain-text summary answers, so
+	// the tool call is the PRIMARY capture path and the text answer is only
+	// the fallback.
+	content, _, toolCalls, err := streamOnce(subCtx, summaryCfg, summaryMsgs, true, offloadToolDef())
 	if err != nil {
 		summaryCfg.BaseURL = cfg.BaseURL // fall back
-		content, _, _, err = streamOnce(subCtx, summaryCfg, summaryMsgs, true)
+		content, _, toolCalls, err = streamOnce(subCtx, summaryCfg, summaryMsgs, true, offloadToolDef())
 	}
-	if err != nil || strings.TrimSpace(content) == "" {
+
+	// Primary: the save_context_summary tool call (any of its calls).
+	summary := ""
+	for _, tc := range toolCalls {
+		if tc.Function.Name != offloadToolName {
+			continue
+		}
+		var args struct {
+			Path    string `json:"path"`
+			Summary string `json:"summary"`
+		}
+		_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
+		if s := strings.TrimSpace(args.Summary); s != "" {
+			summary = s
+			break
+		}
+	}
+	// Fallback: plain-text answer instead of the tool.
+	if summary == "" {
+		summary = strings.TrimSpace(content)
+	}
+	if err != nil || summary == "" {
 		if subCtx.Err() == context.DeadlineExceeded {
 			fmt.Fprintln(os.Stderr, "⏱️  AI summary timed out — using structured fallback")
 		} else {
@@ -454,7 +508,7 @@ Constraints:
 		return manualPrefix + buildStructuredSummary(msgs)
 	}
 
-	return aiPrefix + content
+	return aiPrefix + summary
 }
 
 // buildSummaryPrompt constructs the prompt sent to the AI summariser.
@@ -466,7 +520,8 @@ func buildSummaryPrompt(msgs []Message) string {
 		"Produce a concise but complete summary preserving: " +
 		"all decisions made, key facts established, file paths or code discussed, " +
 		"tool calls and their outcomes, and any open questions. " +
-		"Be dense — omit pleasantries only.\n\n" +
+		"Be dense — omit pleasantries only. " +
+		"Submit the summary by calling the save_context_summary tool with it as the \"summary\" argument.\n\n" +
 		transcript
 }
 
@@ -477,6 +532,55 @@ func buildSummaryPrompt(msgs []Message) string {
 //   - a content snippet per message (capped to keep the summary tight)
 //
 // This is used both as the AI prompt transcript and as the standalone fallback.
+// buildChunkedStructuredSummary is the no-model-call fallback used when the
+// summarize endpoint itself rejects the request (prompt is too long — the
+// conversation is bigger than the endpoint context). It is BOUNDED by
+// construction: only ~maxChars of the newest turns are kept, so the result
+// can never re-overflow anything. Older turns are represented by a single
+// roll-up line carrying their count and span.
+func buildChunkedStructuredSummary(msgs []Message) string {
+	const maxChars = 12000 // ~3k tokens at the conservative 4 chars/token
+	var parts []string
+	total := 0
+	// Walk newest-first so the budget goes to the most recent context.
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "--- turn %d [%s] ---\n", i+1, m.Role)
+		text := extractText(m)
+		if len(text) > 300 {
+			text = text[:297] + "…"
+		}
+		if text != "" {
+			sb.WriteString(text)
+			sb.WriteString("\n")
+		}
+		for _, tc := range m.ToolCalls {
+			args := tc.Function.Arguments
+			if len(args) > 120 {
+				args = args[:117] + "…"
+			}
+			fmt.Fprintf(&sb, "  [tool_call] %s(%s)\n", tc.Function.Name, args)
+		}
+		sb.WriteString("\n")
+		chunk := sb.String()
+		if total+len(chunk) > maxChars {
+			older := len(msgs) - i - 1
+			if older > 0 {
+				parts = append(parts, fmt.Sprintf("--- %d older turn(s) dropped (chunked summary budget exhausted) ---\n", older))
+			}
+			break
+		}
+		parts = append(parts, chunk)
+		total += len(chunk)
+	}
+	// Reverse back to chronological order.
+	for i, j := 0, len(parts)-1; i < j; i, j = i+1, j-1 {
+		parts[i], parts[j] = parts[j], parts[i]
+	}
+	return strings.Join(parts, "")
+}
+
 func buildStructuredSummary(msgs []Message) string {
 	var b strings.Builder
 
@@ -674,8 +778,18 @@ func safePairStart(rest []Message) int {
 	if len(userIdxs) == 0 {
 		return 0
 	}
-	if len(userIdxs) <= safePairs {
+	// When the whole history fits INSIDE the safe-zone allowance, protect it
+	// all — but only when it is small. An oversized history with few user
+	// questions (e.g. two 1250-token turns against a tiny budget) must still
+	// have its middle cut: protecting everything then makes the target
+	// unreachable and the truncation floor never engages.
+	if len(userIdxs) <= safePairs && contextSize(rest) <= safePairs*400 {
 		return userIdxs[0]
+	}
+	if len(userIdxs) <= safePairs {
+		// Oversized but few questions: protect from the LAST user question so
+		// the live exchange stays verbatim while older material is compressible.
+		return userIdxs[len(userIdxs)-1]
 	}
 	return userIdxs[len(userIdxs)-safePairs]
 }
@@ -709,6 +823,17 @@ func truncateToTarget(msgs []Message, target int, protectedFrom int) []Message {
 	out := make([]Message, len(msgs))
 	copy(out, msgs)
 	markerTok := len(truncMarker) / 4
+
+	// Reasoning is the cheapest loss available: strip it from EVERY message
+	// first, not just the ones the cut order reaches. The cut order is
+	// size-driven, so a small-but-thinking message sitting in the protected
+	// zone (or a history whose payload is almost all reasoning) otherwise
+	// kept its Thinking intact and could not converge on the target — the
+	// "still ~1774 tokens over target" case where the whole overage was
+	// invisible reasoning inside protected pairs.
+	for i := range out {
+		out[i].Thinking = ""
+	}
 
 	// The protected zone [protectedFrom, len(out)) is NEVER cut, even when the
 	// target is unreachable — the safe zone winning over the target is by
@@ -936,7 +1061,7 @@ func repairTruncatedJSON(s string) string {
 		payload += markerEsc + `"`
 	}
 
-	if json.Valid([]byte(payload+closersStr)) {
+	if json.Valid([]byte(payload + closersStr)) {
 		return payload + closersStr
 	}
 	// Still invalid (dangling key, trailing comma, partial \uXXXX, …): drop
