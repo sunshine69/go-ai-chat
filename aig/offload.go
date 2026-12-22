@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -81,6 +82,17 @@ func offloadSubCfg(ctx context.Context, config Config) (context.Context, Config)
 	subCfg.Model = offloadModel(config)
 	if config.SummaryModelUrl != "" {
 		subCfg.BaseURL = config.SummaryModelUrl
+	}
+	// The summary is BY DEFINITION much smaller than the conversation it
+	// replaces, and it is produced while the WHOLE conversation is still in the
+	// prompt. max_tokens == ContextLimit (the single knob) therefore lets the
+	// model spend the entire budget on hidden reasoning and return an EMPTY
+	// summary with finish_reason=length — the "summary sub-call answered with
+	// text" / empty-fallback branch of the live loop. Cap the sub-call at the
+	// summary budget (plus room for a complete answer), floored so a tiny
+	// ContextLimit still yields a usable summary.
+	if budget := offloadSummaryBudget(config, nil); budget > 0 {
+		subCfg.MaxTokens = min(max(budget, 512), max(config.MaxTokens, 512))
 	}
 	timeout, err := time.ParseDuration(config.SummaryModelTimeout)
 	if err != nil {
@@ -276,9 +288,28 @@ const offloadKeepTurns = 5
 // very next turn even though the history still carried the original.
 func hasPendingOffloadInstruction(msgs []Message) bool {
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if isPendingOffloadInstruction(msgs[i]) {
-			return true
+		if !isPendingOffloadInstruction(msgs[i]) {
+			continue
 		}
+		// The LAST pending instruction decides: once the model has answered
+		// it (an assistant message follows — text summary or a tool call),
+		// the instruction is resolved even though the marker text is still in
+		// the history (the rebuild resolves it later). Treating such an
+		// instruction as still pending made the proactive check force a
+		// rebuild instead of appending a fresh one — and after the rebuild
+		// the marker-free window immediately went over budget again, so the
+		// check re-appended ANOTHER instruction on every iteration (the
+		// re-instruction loop). Only an instruction with NOTHING after it is
+		// genuinely pending.
+		for j := i + 1; j < len(msgs); j++ {
+			if msgs[j].Role == "assistant" {
+				return false // answered by the model — resolved
+			}
+			if msgs[j].Role == "user" && !strings.Contains(extractText(msgs[j]), offloadInstructionMarker) {
+				return false // a real user turn followed — the instruction is stale
+			}
+		}
+		return true // the instruction is the last message: nothing answered it yet
 	}
 	return false
 }
@@ -351,6 +382,28 @@ func splitExistingOffloadSummary(msgs []Message) (existing string, tail []Messag
 		return "", nil, false
 	}
 	return extractText(msgs[idx]), dropLeadingToolMsgs(msgs[idx+1:]), true
+}
+
+// stripSummaryEnvelope removes the rebuilt window's summary header
+// (marker line + the parenthesised budget note) from a summary content,
+// leaving just the raw summary text. Used before feeding an EXISTING window's
+// summary into shrinkOffloadWindow / rebuildOffloadWindow — those re-add the
+// header themselves, so passing the enveloped text would stack two headers.
+func stripSummaryEnvelope(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.Index(s, offloadSummaryMarker); i >= 0 {
+		s = s[i+len(offloadSummaryMarker):]
+	}
+	// Drop the leading parenthesised header note: "(The full conversation …
+	// verbatim.)" (or "… verbatim.)" without the trailing period in the
+	// shrink-path variant). Find the closing paren and skip past it.
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "(") {
+		if end := strings.Index(s, ")"); end >= 0 {
+			s = s[end+1:]
+		}
+	}
+	return strings.TrimSpace(s)
 }
 
 // offloadToolCallIDs collects the call IDs of every save_context_summary
@@ -724,6 +777,107 @@ func rebuildOffloadWindow(ctx context.Context, config Config, msgs []Message, su
 //  3. As a last resort re-trim the whole window with the summary unprotected
 //     (offload disarmed in a cloned config so trimContext does not recurse
 //     into offloadContext).
+//
+// truncateOversizedTail cuts the text of the largest messages in tail until
+// tail fits budgetTok. Pair-dropping cannot always converge: when ONE message
+// inside the newest live pair is enormous (a giant tool result, a pasted file),
+// dropping older pairs leaves it as the whole payload and the window stays over
+// target. Cutting the text of the biggest messages keeps every message — and
+// therefore the tool-call pairing and the user's question — while making the
+// window fit. Tool-call arguments are preserved in shape (JSON-aware cut) so a
+// strict endpoint parser still accepts the history.
+func truncateOversizedTail(tail []Message, budgetTok int) []Message {
+	if budgetTok <= 0 || contextSize(tail) <= budgetTok {
+		return tail
+	}
+	out := make([]Message, len(tail))
+	copy(out, tail)
+	const markerTok = 40 // room for the "…[truncated to fit context limit]" marker
+	// A tool result / pasted file that ALONE eats most of the budget is not
+	// worth keeping in truncated form — the head-and-tail cut leaves a useless
+	// 100KB fragment and still crowds out everything else. Replace it with a
+	// short placeholder that names what it was, so the tool pairing stays valid
+	// (the assistant's call still has its result) and the model knows the content
+	// exists without paying for it.
+	dropFloor := budgetTok / 2
+	if dropFloor < 2000 {
+		dropFloor = 2000
+	}
+	for i := range out {
+		if out[i].Role != "tool" {
+			continue
+		}
+		if estMessageTokens(out[i]) <= dropFloor {
+			continue
+		}
+		name := out[i].Name
+		if name == "" {
+			name = "tool result"
+		}
+		out[i].Content = "[large " + name + " result omitted from the offloaded context to fit the token budget]"
+		out[i].Thinking = ""
+	}
+	over := contextSize(out) - budgetTok
+	if over <= 0 {
+		return out
+	}
+	// Largest payloads first: one giant tool result usually IS the overage.
+	order := make([]int, len(out))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(a, b int) bool {
+		return estMessageTokens(out[order[a]]) > estMessageTokens(out[order[b]])
+	})
+	for _, i := range order {
+		if over <= 0 {
+			break
+		}
+		m := out[i]
+		// Reasoning is the cheapest loss: drop it from every message first.
+		over -= len(m.Thinking) / 4
+		m.Thinking = ""
+		for j := range m.ToolCalls {
+			args := m.ToolCalls[j].Function.Arguments
+			argsTok := len(args) / 4
+			if argsTok <= markerTok {
+				continue
+			}
+			budget := argsTok - markerTok - over
+			if budget < markerTok+8 {
+				budget = markerTok + 8
+			}
+			if budget >= argsTok {
+				continue
+			}
+			m.ToolCalls[j].Function.Arguments = truncateJSONArgs(args, budget)
+			over -= argsTok - len(m.ToolCalls[j].Function.Arguments)/4
+		}
+		text, isString := m.Content.(string)
+		if !isString {
+			out[i] = m
+			continue
+		}
+		contentTok := len(text) / 4
+		if contentTok <= markerTok {
+			out[i] = m
+			continue
+		}
+		budget := contentTok - markerTok - over
+		if budget < markerTok+8 {
+			budget = markerTok + 8
+		}
+		if budget >= contentTok {
+			out[i] = m
+			continue
+		}
+		m.Content = cutToFit(text, budget)
+		over -= contentTok - (budget + markerTok)
+		out[i] = m
+	}
+	return out
+}
+
 func shrinkOffloadWindow(ctx context.Context, config Config, system []Message, summary string, tail []Message, target int) []Message {
 	summaryMsg := func(s string) Message {
 		return Message{
@@ -751,13 +905,25 @@ func shrinkOffloadWindow(ctx context.Context, config Config, system []Message, s
 	}
 	if tailSize > target/2 {
 		fmt.Fprintf(os.Stderr, "✂️  Kept tail alone is ~%d tokens (> %d) — shrinking it oldest-pair-first\n", tailSize, target/2)
-		for contextSize(tail) > avail && len(tail) > 1 {
+		// The user's LAST question must survive the shrink: dropping pairs
+		// until nothing is left would hand the model a summary with no task in
+		// it (the "tail without them" case — offload kept 2 messages and the
+		// live question was gone). Never drop the newest user message.
+		lastUser := lastUserIndex(tail)
+		hardFloor := len(tail)
+		if lastUser >= 0 {
+			hardFloor = lastUser
+		}
+		for contextSize(tail) > avail && hardFloor < len(tail)-1 {
 			pairEnd := len(tail)
 			for j := 1; j < len(tail); j++ {
 				if tail[j].Role == "user" {
 					pairEnd = j
 					break
 				}
+			}
+			if pairEnd >= len(tail) || pairEnd >= hardFloor {
+				break // only the newest question is left — stop here
 			}
 			var shrunk []Message
 			for j := pairEnd; j < len(tail); j++ {
@@ -769,6 +935,12 @@ func shrinkOffloadWindow(ctx context.Context, config Config, system []Message, s
 			}
 			tail = next
 		}
+		// Pair-dropping stopped (the newest question must stay), but the kept
+		// tail may STILL be over its share because a single message inside it is
+		// enormous — a giant tool result / pasted file that IS the live pair.
+		// Cutting the newest message's text is the only way to converge, and it
+		// keeps the message (and its tool pairing) instead of losing the turn.
+		tail = truncateOversizedTail(tail, avail)
 		tail = dropLeadingToolMsgs(tail)
 		rebuilt = concat(system, []Message{summaryMsg(summary)}, tail)
 	}
@@ -785,6 +957,27 @@ func shrinkOffloadWindow(ctx context.Context, config Config, system []Message, s
 			protectedFrom = len(system) + 1 + idx
 		}
 		rebuilt = truncateToTarget(rebuilt, target, protectedFrom)
+		// If the protected zone alone was bigger than the budget, the protected
+		// truncation could not converge (the fat tool payload sits INSIDE it).
+		// Re-cut with the boundary at the summary: the newest question keeps its
+		// place in the window, but an oversized payload inside the live pair is
+		// truncated rather than the whole window staying over budget — an
+		// over-budget window is what re-triggers the offload loop forever.
+		if sz := contextSize(rebuilt); sz > target {
+			rebuilt = truncateToTarget(rebuilt, target, len(system)+1)
+		}
+	}
+	if sz := contextSize(rebuilt); sz > target {
+		// Still over after the protected truncation: the surviving safe zone
+		// (the newest question and its pair — including a fat tool payload) is
+		// bigger than the whole budget on its own. Pair-dropping and protected
+		// truncation cannot reach the target, so cut the safe zone too — an
+		// over-budget window is the infinite loop (the backend rejects it and
+		// the caller compresses again), which is worse than a trimmed live
+		// exchange. The summary and the question's TEXT stay; oversized tool
+		// payloads inside the newest pair are truncated.
+		fmt.Fprintf(os.Stderr, "✂️  Newest pair alone is ~%d tokens (> target %d) — cutting it too\n", sz, target)
+		rebuilt = truncateToTarget(rebuilt, target, len(system)+1)
 	}
 	if sz := contextSize(rebuilt); sz > target {
 		// The summary itself is oversized. Re-trim with offload disarmed in a
@@ -812,6 +1005,17 @@ func offloadContext(ctx context.Context, config Config, msgs []Message) []Messag
 	if len(toCompress) == 0 {
 		// Nothing but a system prompt — nothing to offload.
 		return msgs
+	}
+
+	// ONE-SHOT GUARD. This path spends a DEDICATED model call on the summary,
+	// so it must never run for a turn that already produced one: that is the
+	// "ask the model to summarize again and again" loop — a second summary of
+	// the very conversation the model just summarized, plus a second .md
+	// artifact. trimContext gates on this too; the check lives here so every
+	// caller (batch, tests, future paths) is covered.
+	if !offloadAllowedThisTurn() {
+		fmt.Fprintln(os.Stderr, "📊 Offload mode: window already offloaded — compressing in place instead of a second summarize call")
+		return compressOffloadWindowInPlace(ctx, config, msgs, "window already offloaded")
 	}
 
 	// --- 1. Build the one-shot sub-history ---
@@ -856,7 +1060,10 @@ func offloadContext(ctx context.Context, config Config, msgs []Message) []Messag
 
 	// --- 3. Measured rebuild (writes the .md artifact + enforces the
 	// half-budget target) ---
-	return rebuildOffloadWindow(ctx, config, msgs, summary)
+	rebuilt := rebuildOffloadWindow(ctx, config, msgs, summary)
+	// Record the one-shot: this turn has now spent its single summarize.
+	noteOffloadRebuild(config.OffloadContext)
+	return rebuilt
 }
 
 // lastNUserPairs returns the newest n user-anchored turns from msgs, where a

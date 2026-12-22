@@ -173,7 +173,19 @@ func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
 	// Offload mode (/offload on) replaces the in-band compression entirely:
 	// summarize the whole conversation in memory via the internal tool and
 	// restart the window to system head + summary + the last few turns.
+	//
+	// ONE-SHOT: only when the window has never been offloaded. The main turn
+	// driver re-checks the window after every turn (main.go's end-of-turn
+	// compression), so without this gate a window that was ALREADY rebuilt in
+	// turn spent a second dedicated summarize sub-call on itself — the same
+	// conversation summarized twice per turn, forever, with a second .md
+	// artifact each time. Past the first rebuild the overage is cut
+	// deterministically (measure → shrink/truncate) and only then handed to the
+	// in-band compression.
 	if offloadArmed(cfg) {
+		if !offloadAllowedThisTurn() {
+			return compressOffloadWindowInPlace(ctx, cfg, msgs, "window already offloaded")
+		}
 		return offloadContext(ctx, cfg, msgs)
 	}
 

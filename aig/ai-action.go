@@ -21,9 +21,31 @@ import (
 // the context and retrying the request.
 var (
 	errContextExceeded = errors.New("CONTEXT SIZE EXCEEDED")  // backend rejected the prompt as too big
-	errOutputTruncated = errors.New("OUTPUT TRUNCATED")       // backend ran out of context mid-generation
+	errOutputTruncated = errors.New("OUTPUT TRUNCATED")       // backend stopped on its OUTPUT cap (finish_reason=length)
 	errStreamCutoff    = errors.New("STREAM CUTOFF DETECTED") // stream produced nothing usable / died mid-flight
 )
+
+// errOutputCapHit is the specific, COMMON case of errOutputTruncated: the
+// backend simply used up max_tokens. It is NOT a context-full signal.
+//
+// max_tokens == ContextLimit is one knob on purpose, so a long answer that
+// needs the whole budget ends with finish_reason="length" and, with hidden
+// reasoning, can end with ZERO visible content. Treating that as "the context
+// is full" was the offload runaway loop:
+//
+//	watchdog: "output truncated (context nearly full)"
+//	  → askAI needTrimCtx → offload rebuild of a 982-token window (budget 2500)
+//	  → the summary sub-call hits the same output cap → no summary → fallback
+//	  → resend the same oversized ANSWER → capped again → loop (minutes each)
+//
+// askAI now separates the two: errOutputCapHit nudges the model to keep the
+// answer shorter and NEVER touches the context; only a real overflow
+// (errContextExceeded) or a truncation on an actually-full window compresses.
+var errOutputCapHit = fmt.Errorf("%w: output cap", errOutputTruncated)
+
+// isOutputCapHit reports whether err is the "the model ran out of max_tokens"
+// case rather than a genuine context overflow.
+func isOutputCapHit(err error) bool { return errors.Is(err, errOutputCapHit) }
 
 // errMalformedToolCall builds the "MALFORMED TOOL CALL" error with a concrete
 // reason appended, so the askAI nudge can tell the model exactly which call
@@ -109,10 +131,24 @@ func shouldTrim(config Config, estTokens int, foundAndExecToolCall bool) bool {
 	return estTokens >= ceiling
 }
 
+// askAIReturn is the single exit point of the askAI tool loop. It reconciles
+// the offload one-shot state with the window about to be handed to the caller
+// BEFORE the caller's end-of-turn compression runs — without it, main.go's
+// shouldTrim → trimContext check would spend a second summarize on a window
+// that was just rebuilt (see offload_oneshot.go).
+func askAIReturn(content, thinking string, workingMsgs []Message, err error) (string, string, []Message, error) {
+	return content, thinking, workingMsgs, err
+}
+
 // askAI — streams the response; if MCP is active, injects tools and handles
 // tool_calls returned by the model in a loop until the model gives a final answer.
 // This is one user -> model turn, which may contain multiple model -> tool -> model sub-turns.
 func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bool) (string, string, []Message, error) {
+	// A new turn gets a fresh offload one-shot: this turn MAY ask the model to
+	// summarize once. (The window askAI hands back is reconciled by
+	// syncOffloadSession before the caller compresses or persists it, and
+	// beginOffloadTurn re-opens the slot for the NEXT turn.)
+	beginOffloadTurn()
 	// Build a local copy of history for the tool loop — we extend it as we call tools
 	workingMsgs := make([]Message, len(msgs))
 	copy(workingMsgs, msgs)
@@ -134,6 +170,20 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 	// history and the next iteration would append ANOTHER one and resend the
 	// still over-budget context: the repeated-nudge infinite loop.
 	pendingOffloadInstruction := false
+	// Offload is ONE-SHOT PER WINDOW, not per askAI call: the summarize request
+	// is spent at most once, and everything after it is done by creating the
+	// context, MEASURING it and cutting it deterministically (fold into the
+	// existing summary, drop middle pairs, truncate) — never by asking the
+	// model again.
+	//
+	// The state lives in offloadSess (offload_oneshot.go) rather than in locals
+	// because the turn does not end here: main.go re-checks the window the
+	// moment askAI returns (end-of-turn compression → trimContext →
+	// offloadContext) and a local counter cannot see that second pass. See
+	// offload_oneshot.go for the full story.
+	//
+	// Without the rule the loop is: rebuild → model mimics the tool call (or a
+	// fresh instruction is appended) → rebuild → … forever.
 	// Looping tools calls within 1 turn: if the model returns a tool_call, we execute it and feed the result back to the model until it returns a final answer (no tool calls).
 	// We also detect and handle various failure modes (stall, cutoff, thinking loops) and nudge the model to continue or change its approach by crafting a user message that tells it to continue or change its thinking.
 	for {
@@ -162,25 +212,68 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 			// half the budget) in place; the loop then continues and the
 			// rebuilt context is prefilled exactly ONCE, carrying the user's
 			// real (last) question — which survives the rebuild verbatim.
+			//
+			// ONE-SHOT RULE: the model is asked to summarize AT MOST ONCE for
+			// the current window. After the single offload rebuild, any
+			// remaining overage is compressed DETERMINISTICALLY (create the
+			// context, measure it, fold into the existing summary / drop middle
+			// pairs / truncate oversized messages) — never with another
+			// instruction round-trip.
 			if currentEstToken >= trimBudget(config) {
-				// One instruction at a time: if an unanswered instruction
-				// already sits in the history (this loop re-entered with the
-				// context still over budget — the previous answer was text,
-				// the turn was interrupted, or the model ignored it), do NOT
-				// append a second one. Piled-up instructions are pure noise
-				// the model reads as "another summarize request" and may try
-				// to answer BOTH. Instead, force the rebuild NOW from whatever
-				// summary we have (captured tool argument, or the model's
-				// plain-text answer to the pending instruction) — the window
-				// shrinks and the loop continues with the real task.
+				if offloadAlreadyOffloaded() {
+					// The window has already been offloaded (this turn, or the
+					// end-of-turn compression of a previous turn) and it is
+					// STILL over budget (fat tail, giant summary). Ask nothing
+					// of the model: compress in place against the same target
+					// and continue. Bounded: shrinkOffloadWindow protects the
+					// newest user-anchored pair over the target by design, so
+					// repeated non-convergence means the live exchange alone is
+					// oversized — then fall back to the deterministic in-band
+					// compression (offload disarmed in a cloned config) once,
+					// and if THAT cannot converge either, send as-is and let
+					// the backend-overflow path react. Never append another
+					// summarize instruction: that is the infinite loop.
+					if offloadCompressBudgetExhausted() {
+						fmt.Fprintf(os.Stderr, "📊 Offload mode: still ~%d tokens ≥ budget %d after %d in-place compressions — deterministic fallback ...\n",
+							currentEstToken, trimBudget(config), offloadSess.compressTries)
+						innerCfg := config
+						innerCfg.OffloadContext = false
+						workingMsgs = trimContext(ctx, innerCfg, workingMsgs)
+						if contextSize(workingMsgs) >= trimBudget(config) {
+							fmt.Fprintf(os.Stderr, "📊 Offload mode: ~%d tokens still ≥ budget %d — sending as-is (backend overflow path will react)\n",
+								contextSize(workingMsgs), trimBudget(config))
+						}
+					} else {
+						workingMsgs = compressOffloadWindowInPlace(ctx, config, workingMsgs,
+							fmt.Sprintf("~%d tokens ≥ budget %d — already offloaded", currentEstToken, trimBudget(config)))
+					}
+					continue
+				}
+				// No rebuild has happened yet this turn. One instruction at a
+				// time: if an unanswered instruction already sits in the
+				// history (this loop re-entered with the context still over
+				// budget — the previous answer was text, the turn was
+				// interrupted, or the model ignored it), do NOT append a
+				// second one. Piled-up instructions are pure noise the model
+				// reads as "another summarize request" and may try to answer
+				// BOTH. Instead, force the rebuild NOW from whatever summary
+				// we have (captured tool argument, or the model's plain-text
+				// answer to the pending instruction) — the window shrinks and
+				// the loop continues with the real task.
 				if hasPendingOffloadInstruction(workingMsgs) {
 					fmt.Fprintf(os.Stderr, "📊 Offload mode: ~%d tokens ≥ budget %d — instruction already pending; rebuilding window in-place ...\n",
 						currentEstToken, trimBudget(config))
 					summary := lastOffloadAnswerText(workingMsgs)
+					if summary == "" {
+						summary = capturedOffloadSummary
+					}
 					workingMsgs = rebuildOffloadWindow(ctx, config, workingMsgs, summary)
+					noteOffloadRebuild(true)
+					pendingOffloadInstruction = false
+					capturedOffloadSummary = ""
 					continue
 				}
-				fmt.Fprintf(os.Stderr, "📊 Offload mode: ~%d tokens ≥ budget %d — asking the model to summarize in-place ...\n",
+				fmt.Fprintf(os.Stderr, "📊 Offload mode: ~%d tokens ≥ budget %d — asking the model to summarize in-place (once) ...\n",
 					currentEstToken, trimBudget(config))
 				workingMsgs = append(workingMsgs, Message{Role: "user", Content: offloadInstruction(offloadSummaryBudget(config, workingMsgs))})
 				// Mark the instruction as pending so the no-tool-call exit
@@ -293,16 +386,53 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 			if isTransportDeath {
 				errClass = "AI STREAM STALLED"
 			}
-			needTrimCtx := (errors.Is(err, errContextExceeded) || errors.Is(err, errOutputTruncated) ||
-				// Belt-and-braces: even if a backend spells the overflow
-				// differently and streamOnce failed to tag it, the askAI
-				// loop must not resend the same oversized prompt.
+			// finish_reason="length" alone does NOT mean the context is full:
+			// max_tokens == ContextLimit is one knob by design, so a long answer
+			// hits the OUTPUT cap with a half-empty window. Only a genuine
+			// overflow (backend rejected the prompt) — or a cap hit on a window
+			// that really is at the budget — justifies compressing.
+			outputCapOnly := isOutputCapHit(err) &&
+				!errors.Is(err, errContextExceeded) &&
+				!strings.Contains(errMsg, "prompt is too long") &&
+				!strings.Contains(errMsg, "context_length_exceeded")
+			// A genuine OVERFLOW signal: the backend itself rejected the prompt
+			// as too big. Only this class (and an output-cap hit on a window
+			// that really is at the budget) means "compress the context".
+			backendOverflow := errors.Is(err, errContextExceeded) ||
 				strings.Contains(errMsg, "prompt is too long") ||
-				strings.Contains(errMsg, "context_length_exceeded"))
+				strings.Contains(errMsg, "context_length_exceeded") ||
+				strings.Contains(errMsg, "exceeds the available context size") ||
+				strings.Contains(errMsg, "exceed_context_size")
+			// max_tokens == ContextLimit is one knob by design, so the model
+			// running out of OUTPUT room (finish_reason=length) is routine and
+			// says nothing about the context. It only justifies compressing when
+			// the window is genuinely at the budget; otherwise it is answered
+			// with a "be concise" nudge below. Treating it as overflow is what
+			// fired the offload machine at a 982-token window with a 2500
+			// budget and looped for minutes per round.
+			windowFull := trimBudget(config) > 0 && contextSize(workingMsgs) >= trimBudget(config)
+			needTrimCtx := backendOverflow || (isOutputCapHit(err) && windowFull)
 			fmt.Fprintf(os.Stderr, "\n> ⚠️  [DEBUG] Stream error: %s - Need trim context: %t\n", errMsg, needTrimCtx)
 			// needTrimCtx = needTrimCtx || (strings.Contains(errMsg, "exceed_context_size") || strings.Contains(errMsg, "exceeds the available context size"))
 			if ctx.Err() == nil || needTrimCtx {
 				fmt.Fprintf(os.Stderr, "\n> ⚠️  [DEBUG] Get inside. ctx.Err: %v\n", ctx.Err())
+				if outputCapOnly && !windowFull {
+					// The model filled max_tokens with an answer (or hidden
+					// reasoning) that did not finish. The context is fine —
+					// tell it to be brief and let it continue. Never compress,
+					// never offload, never summarize: nothing is wrong with the
+					// window. Bounded like every other nudge class.
+					if retryBudget <= 0 {
+						fmt.Fprintf(os.Stderr, "\n> ❌ Output-cap retries exhausted (%d) — accepting the truncated answer.\n", retryBudget)
+						finalizeTurn()
+						return askAIReturn(accumulatedContent.String()+content, accumulatedThinking.String()+thinking, workingMsgs, nil)
+					}
+					retryBudget--
+					fmt.Fprintln(os.Stderr, fmt.Sprintf("> 📏 [Nudge] Answer hit the output cap (max_tokens=%d) — continuing with a shorter answer. Context is fine (~%d tokens of %d).",
+						config.MaxTokens, contextSize(workingMsgs), trimBudget(config)))
+					remindAiFunc(fmt.Sprintf("Your previous answer was cut off because it exceeded the output limit of %d tokens. The conversation context is NOT full — do not summarize it. Reply with a CONCISE answer that fits well within the limit, and finish it completely.", config.MaxTokens))
+					continue
+				}
 				if needTrimCtx {
 					// Context overflow: the request was too big for the backend.
 					// Trim and retry — bounded by retryBudget, and only while we
@@ -310,11 +440,17 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 					if trimRetries >= retryBudget {
 						fmt.Fprintf(os.Stderr, "\n> ❌ Context trim retry budget exhausted (%d) — giving up on this turn.\n", retryBudget)
 						finalizeTurn()
-						return accumulatedContent.String() + content, accumulatedThinking.String() + thinking, workingMsgs, err
+						return askAIReturn(accumulatedContent.String()+content, accumulatedThinking.String()+thinking, workingMsgs, err)
 					}
 					trimRetries++
-					fmt.Fprintln(os.Stderr, "\n> 🔁 [System Nudge]: Stream stalled mid-generation due to context nearly full — reconnecting and resuming...")
-					if offloadArmed(config) {
+					fmt.Fprintln(os.Stderr, "\n> 🔁 [System Nudge]: Backend rejected the request as over its context — compressing and resending...")
+					if offloadArmed(config) && windowFull {
+						// The window really is at the budget, so the backend's
+						// overflow report is about OUR context. Offloading here
+						// is legitimate. (The !windowFull case is handled above
+						// as an output-cap nudge, and a backend overflow that
+						// contradicts our own measurement falls through to the
+						// deterministic compression below.)
 						// Offload mode: the backend reported overflow even though
 						// the proactive budget check already ran the in-place
 						// summarization turn. Two ways the summary can be missing
@@ -334,15 +470,44 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 							// material we have — use it.
 							capturedOffloadSummary = content
 						}
+						if offloadAlreadyOffloaded() {
+							// One-shot rule: the window has already been
+							// offloaded. A SECOND summarize round-trip here
+							// (offloadContext runs a dedicated model call) is
+							// what produced the endless overflow→rebuild
+							// cycles. The window already carries a summary —
+							// compress it in place, deterministically.
+							workingMsgs = compressOffloadWindowInPlace(ctx, config, workingMsgs,
+								fmt.Sprintf("overflow, but already offloaded (~%d tokens)", estimateTokens(workingMsgs)))
+							continue
+						}
 						fmt.Fprintf(os.Stderr, "📊 Offload mode: rebuilding context in-place (~%d tokens)... ", estimateTokens(workingMsgs))
 						workingMsgs = offloadContext(ctx, config, workingMsgs)
+						// offloadContext already records the one-shot and
+						// syncs the session; the sync here covers a rebuild
+						// that produced no summary message (deterministic
+						// fallback on an empty history) so the slot is spent
+						// either way.
+						noteOffloadRebuild(true)
 						fmt.Fprintln(os.Stderr, "done")
 						continue
 					}
 					// The backend reported overflow: compress and retry. The
 					// trim below runs unconditionally on this signal — the
 					// proactive budget check does not apply here.
+					before := fmt.Sprintf("%v", workingMsgs)
 					_trimContext()
+					if fmt.Sprintf("%v", workingMsgs) == before {
+						// Compression changed NOTHING — the window is not what
+						// the backend thinks is too big (measured under budget,
+						// or nothing left worth cutting). Resending the same
+						// bytes is the infinite loop: give up on this turn
+						// instead of spinning.
+						fmt.Fprintf(os.Stderr, "\n> ❌ Compression made no change (~%d tokens, budget %d) — the window is not over budget. Ending turn instead of resending.\n",
+							contextSize(workingMsgs), trimBudget(config))
+						finalizeTurn()
+						return askAIReturn(accumulatedContent.String()+content, accumulatedThinking.String()+thinking, workingMsgs, err)
+					}
 					remindAiFunc("Your context size is nearly full causing instability. Carefull when reading large files or thinking for too long. Need more action. Continue.")
 					continue
 				}
@@ -352,7 +517,7 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 				if retryBudget <= 0 {
 					fmt.Fprintf(os.Stderr, "\n> ❌ Retry budget exhausted — giving up on this turn.\n")
 					finalizeTurn()
-					return accumulatedContent.String() + content, accumulatedThinking.String() + thinking, workingMsgs, err
+					return askAIReturn(accumulatedContent.String()+content, accumulatedThinking.String()+thinking, workingMsgs, err)
 				}
 				retryBudget--
 				switch errClass {
@@ -410,7 +575,7 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 					// loudly instead of spinning.
 					fmt.Fprintf(os.Stderr, "\n> ❌ Endpoint rejected history but nothing in it was repairable — giving up on this turn.\n")
 					finalizeTurn()
-					return accumulatedContent.String() + content, accumulatedThinking.String() + thinking, workingMsgs, err
+					return askAIReturn(accumulatedContent.String()+content, accumulatedThinking.String()+thinking, workingMsgs, err)
 				case "UNSUPPORTED TOOL CALL":
 					// llama-server rejected the SHAPE of a stored tool call
 					// ("Unsupported tool call type: {...}" with id/type
@@ -447,13 +612,13 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 				default:
 					fmt.Fprintf(os.Stderr, "\n> 🔁 [WARN] Does it match any of the case. errMsg: '%s'\n", errMsg)
 					finalizeTurn()
-					return accumulatedContent.String() + content, accumulatedThinking.String() + thinking, workingMsgs, err
+					return askAIReturn(accumulatedContent.String()+content, accumulatedThinking.String()+thinking, workingMsgs, err)
 				}
 			} else {
 				fmt.Fprintf(os.Stderr, "\n> ⚠️  [DEBUG] Context canceled by user/system: %v\n", ctx.Err())
 			}
 			finalizeTurn()
-			return accumulatedContent.String() + content, accumulatedThinking.String() + thinking, workingMsgs, err
+			return askAIReturn(accumulatedContent.String()+content, accumulatedThinking.String()+thinking, workingMsgs, err)
 		}
 		collectContentAndThink()
 		// If AI chose to "stop" naturally, but left you with ZERO tools and ZERO text. No error return
@@ -515,8 +680,13 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 				if len(strings.TrimSpace(content)) >= 40 {
 					summary = content
 				}
+				if summary == "" {
+					summary = capturedOffloadSummary
+					capturedOffloadSummary = ""
+				}
 				fmt.Fprintf(os.Stderr, "📊 Offload mode: model answered the instruction without the tool — rebuilding window in-place (~%d tokens)... ", estimateTokens(workingMsgs))
 				workingMsgs = rebuildOffloadWindow(ctx, config, workingMsgs, summary)
+				noteOffloadRebuild(true)
 				fmt.Fprintln(os.Stderr, "done")
 				continue
 			}
@@ -525,7 +695,7 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 			// Trim trailing newlines from the response to avoid blank lines
 			content := strings.TrimRight(accumulatedContent.String(), "\n\r")
 			thinking := strings.TrimRight(accumulatedThinking.String(), "\n\r")
-			return content, thinking, workingMsgs, nil
+			return askAIReturn(content, thinking, workingMsgs, nil)
 		} else {
 			foundAndExecToolCall = false // reset it here
 			pendingOffloadInstruction = false
@@ -555,56 +725,48 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 				if strings.TrimSpace(args.Summary) != "" {
 					capturedOffloadSummary = args.Summary
 				}
-				// In-place offload: the model answered the injected summarize
-				// instruction with the tool right here in the live turn.
-				// Rebuild the window NOW (system head + summary + last pairs,
-				// capped at half the budget), then break straight back to the
-				// top of the loop — do NOT append the tool result or call the
-				// model again for a "final response". The rebuild wipes the
-				// tool turn anyway, so an extra model call there would just be
-				// a wasted round-trip. The rebuilt context is prefilled once
-				// and the model continues with its real task.
-				if offloadArmed(config) {
-					if capturedOffloadSummary == "" {
-						// Degenerate empty tool call (truncated args). Tell the
-						// model the capture failed so the loop continues with a
-						// valid tool result instead of rebuilding on nothing.
-						workingMsgs = append(workingMsgs, Message{
-							Role:       "tool",
-							ToolCallID: tc.ID,
-							Name:       tc.Function.Name,
-							Content:    "error: empty summary — call " + offloadToolName + " again with the full summary text",
-						})
-						continue
-					}
-					fmt.Fprintf(os.Stderr, "📊 Offload mode: rebuilding context in-place (~%d tokens)... ", estimateTokens(workingMsgs))
-					workingMsgs = rebuildOffloadWindow(ctx, config, workingMsgs, capturedOffloadSummary)
-					fmt.Fprintln(os.Stderr, "done")
-					// The capture is consumed by the rebuild; clear it so a
-					// later pickOffloadSummary in this turn cannot resurrect a
-					// stale summary.
-					capturedOffloadSummary = ""
-					foundAndExecToolCall = true
-					// Skip the tool-result append below (the rebuild wiped the
-					// tool turn anyway) and go straight back to the top of the
-					// loop.
-					break toolLoop
+				// ONE-SHOT RULE: this window has already been offloaded — the
+				// summary is in place. A second save_context_summary call is the
+				// mimic loop (the model sees the rebuilt summary in-context and
+				// re-emits it as a tool call — capture → fold → capture → fold,
+				// forever: the "Offload capture (disarmed) … window already
+				// offloaded — folding …" ping-pong). Answer with a tool result
+				// that points at the existing summary and tells the model to
+				// continue the task — never rebuild again, and never append a
+				// new summarize instruction. The result stays in the window
+				// (only the assistant turn carrying it is stripped later), so
+				// the pairing stays valid and the next model call sees the
+				// answer and continues.
+				if offloadAlreadyOffloaded() {
+					fmt.Fprintln(os.Stderr, "📊 Offload mode: save_context_summary called again — answering with 'already offloaded' (no second rebuild)")
+					workingMsgs = append(workingMsgs, Message{
+						Role:       "tool",
+						ToolCallID: tc.ID,
+						Name:       tc.Function.Name,
+						Content:    "ok: the context was already offloaded — the summary is in place. Do NOT call save_context_summary again; continue the task.",
+					})
+					continue
 				}
-				// Offload disarmed: the model summarized on its own initiative.
-				// Rebuild the window right here from the captured summary — the
-				// same in-place path the armed flow uses. Previously this just
-				// returned "ok: summary captured" and kept the assistant
-				// save_context_summary tool turn in the history: the next
-				// compression baked the (now-stale) summary into its transcript
-				// AND the re-sent context made the model repeat the tool call
-				// verbatim — the "Planning tool call (JSON): save_context_summary"
-				// loop seen after long turns.
+				// In-place offload: the model answered the injected summarize
+				// instruction with the tool right here in the live turn (or
+				// called the tool on its own initiative — offload disarmed;
+				// both paths take the SAME rebuild below, so a spontaneous
+				// model-triggered offload behaves exactly like the CLI
+				// /offload trigger). Rebuild the window NOW (system head +
+				// summary + last pairs, capped at half the budget), then break
+				// straight back to the top of the loop — do NOT append the
+				// tool result or call the model again for a "final response".
+				// The rebuild wipes the tool turn anyway, so an extra model
+				// call there would just be a wasted round-trip. The rebuilt
+				// context is prefilled once and the model continues with its
+				// real task.
 				if capturedOffloadSummary == "" {
 					capturedOffloadSummary = args.Summary
 				}
 				if strings.TrimSpace(capturedOffloadSummary) == "" {
-					// Degenerate empty call: valid tool result so the loop can
-					// continue instead of leaving a dangling call.
+					// Degenerate empty tool call (truncated args). Tell the
+					// model the capture failed so the loop continues with a
+					// valid tool result instead of rebuilding on nothing.
 					workingMsgs = append(workingMsgs, Message{
 						Role:       "tool",
 						ToolCallID: tc.ID,
@@ -613,11 +775,20 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 					})
 					continue
 				}
-				fmt.Fprintf(os.Stderr, "📊 Offload capture (disarmed): rebuilding context in-place (~%d tokens)... ", estimateTokens(workingMsgs))
+				fmt.Fprintf(os.Stderr, "📊 Offload mode%s: rebuilding context in-place (~%d tokens)... ",
+					map[bool]string{true: " (model-initiated)", false: ""}[offloadArmed(config)], estimateTokens(workingMsgs))
 				workingMsgs = rebuildOffloadWindow(ctx, config, workingMsgs, capturedOffloadSummary)
+				fmt.Fprintln(os.Stderr, "done")
+				// The capture is consumed by the rebuild; clear it so a
+				// later pickOffloadSummary in this turn cannot resurrect a
+				// stale summary.
 				capturedOffloadSummary = ""
+				noteOffloadRebuild(offloadArmed(config))
 				foundAndExecToolCall = true
 				sessionStats.RecordToolCall(true)
+				// Skip the tool-result append below (the rebuild wiped the
+				// tool turn anyway) and go straight back to the top of the
+				// loop.
 				break toolLoop
 			}
 
@@ -1243,8 +1414,13 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool, 
 		// this, a truncated stream killed the whole turn at askAI's
 		// classification step before the nudge case could ever run.
 		if serverOutputTruncated {
-			fmt.Fprintln(os.Stderr, "\n> 📊 [Watchdog] Empty stream ended with finish_reason=length — flagging for context trim")
-			return fullContent.String(), thinkingContent.String(), toolCalls, errOutputTruncated
+			// The model spent the whole output budget on hidden reasoning and
+			// produced no visible text: errOutputCapHit (the output cap), NOT a
+			// full context. askAI answers with a "be concise" nudge and leaves
+			// the window alone.
+			fmt.Fprintf(os.Stderr, "\n> 📏 [Watchdog] Empty stream ended with finish_reason=length (max_tokens=%d) — output cap, not a full context (~%d tokens in window)\n",
+				config.MaxTokens, contextSize(msgs))
+			return fullContent.String(), thinkingContent.String(), toolCalls, errOutputCapHit
 		}
 		// Tag with the sentinel so askAI's errors.Is classification recognizes
 		// it; a bare fmt.Errorf fell through to the default arm and ended the
@@ -1257,12 +1433,16 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool, 
 		return fullContent.String(), thinkingContent.String(), toolCalls,
 			errMalformedToolCall(strings.Join(malformedReasons, "; "))
 	}
-	// The server cut the output short (context nearly full): report it as a
-	// distinct error so askAI trims the context and retries, instead of
-	// accepting a half-finished answer as the final one.
+	// The server stopped on its OUTPUT cap (finish_reason=length). That is the
+	// model running out of max_tokens — NOT proof that the CONTEXT is full, and
+	// with max_tokens == ContextLimit (one knob, on purpose) it usually means
+	// nothing more than "the answer wanted more room than the budget allows".
+	// Tagged distinctly so askAI nudges for a shorter answer instead of
+	// compressing a window that may be far under budget (the offload runaway).
 	if serverOutputTruncated && len(toolCalls) == 0 {
-		fmt.Fprintln(os.Stderr, "\n> 📊 [Watchdog] Output truncated by backend (context nearly full) — flagging for context trim")
-		return fullContent.String(), thinkingContent.String(), toolCalls, errOutputTruncated
+		fmt.Fprintln(os.Stderr, fmt.Sprintf("\n> 📏 [Watchdog] Output hit the max_tokens cap (%d) — asking for a shorter answer, context untouched (~%d tokens in window)",
+			config.MaxTokens, contextSize(msgs)))
+		return fullContent.String(), thinkingContent.String(), toolCalls, errOutputCapHit
 	}
 
 	// Summary-sub-call fallback: the backend ignored the forced tool channel

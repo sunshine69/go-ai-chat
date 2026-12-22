@@ -308,7 +308,9 @@ func handleNonInteractive(config *Config) (runmode string) {
 		// Decide on the window askAI actually sent (l_history): when it
 		// offloaded mid-turn the rebuilt window is already inside it and
 		// must not be compressed a second time. Same rule as the other
-		// REPL sites.
+		// REPL sites — syncOffloadSession marks it as already offloaded so
+		// the compression below cuts in place instead of re-summarizing.
+		syncOffloadSession(l_history)
 		if shouldTrim(*config, contextSize(l_history), false) {
 			fmt.Fprintf(os.Stderr, "📊 History ~%d tokens over budget %d — compressing…\n",
 				contextSize(l_history), trimBudget(*config))
@@ -540,6 +542,11 @@ func runREPLWithShell(history *[]Message, shell *readline.Shell, histFile string
 			currentContextPath = filepath.Join(homeDir, ".aig", newContextName)
 		}
 
+		// A new turn: the offload one-shot is unspent for it. The window is
+		// reconciled again below, right before the end-of-turn compression, so
+		// that compression can never spend a SECOND summarize on a window
+		// askAI already rebuilt (see offload_oneshot.go).
+		beginOffloadTurn()
 		baseLen := len(*history)
 		*history = append(*history, Message{Role: "user", Content: userMsg})
 		sessionStats.BeginInteraction()
@@ -571,6 +578,10 @@ func runREPLWithShell(history *[]Message, shell *readline.Shell, histFile string
 		// The window askAI actually sent (l_history) is the truth — when it
 		// offloaded mid-turn the rebuilt window is already inside it, and
 		// re-running compression on the appended copy would summarize twice.
+		// syncOffloadSession marks that window as already offloaded, so the
+		// compression below cuts it in place instead of asking the model for a
+		// second summary of the same conversation.
+		syncOffloadSession(l_history)
 		if shouldTrim(*config, contextSize(l_history), false) {
 			fmt.Fprintf(os.Stderr, "📊 History ~%d tokens over budget %d — compressing…\n",
 				contextSize(l_history), trimBudget(*config))
@@ -1138,6 +1149,8 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 		}
 
 		*history = []Message{}
+		// Fresh window: the offload one-shot no longer applies to it.
+		ResetOffloadSession()
 		pendingFileContent = nil
 
 		if arg != "" {
@@ -1253,6 +1266,8 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 			return
 		}
 		currentContextPath = expandedPath
+		// A different window: the offload one-shot belongs to the previous one.
+		ResetOffloadSession()
 		fmt.Fprintf(os.Stderr, "✅ Switched to context: %s\n", fullArg)
 
 	case "/list", "/l":
@@ -1294,6 +1309,7 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 				if currentContextPath != "" && strings.Contains(currentContextPath, arg) {
 					currentContextPath = ""
 					*history = []Message{}
+					ResetOffloadSession()
 				}
 			}
 		}
@@ -1344,6 +1360,7 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 		os.WriteFile(filepath.Join(homeDir, config.Model+".system"), []byte(systemMsg.Content.(string)), 0o640)
 		fmt.Fprintln(os.Stderr, "✅ System prompt added")
 		*history = []Message{*systemMsg}
+		ResetOffloadSession()
 
 	case "/add", "/a":
 		if arg == "" {
@@ -1388,6 +1405,7 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 		*history = []Message{
 			{Role: "system", Content: content},
 		}
+		ResetOffloadSession()
 
 	case "/r":
 		if arg == "" {
@@ -1652,6 +1670,7 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 		historyLoaded = false
 		*history = []Message{}
 
+		ResetOffloadSession()
 		// Load the latest context from the new config directory, if one exists.
 		// Without this, currentContextPath is set but the history stays empty,
 		// so saveHistory() overwrites the previous context with an empty one.
