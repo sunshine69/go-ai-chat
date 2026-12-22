@@ -24,9 +24,15 @@ working from a clean, small context.
 ## Trigger
 
 The **same** budget knob as everything else: `CONTEXT_LIMIT` (set with
-`/ctx set`). There is no separate offload threshold. When the estimated token
-count of the working history reaches the budget, offload mode runs instead of
-the default in-band compression.
+`/ctx set`). There is no separate offload threshold. Call the value **N**:
+when the estimated token count of the working history reaches N, offload mode
+runs instead of the default in-band compression. Mid tool-call loop the context
+may burst up to **2×N** so the model can carry complete tool results within one
+turn.
+
+There is ONE size rule on both sides of that trigger: **compression always
+lands at or below N/2**. `MAX_CONTEXT_TOKENS` (the endpoint's physical window)
+is not a size knob — it only clamps the target down when N/2 would not fit.
 
 Token counts are estimated locally (~4 chars/token + per-message overhead +
 tool-call argument size), not reported by the backend.
@@ -71,12 +77,32 @@ When the budget is reached and `/offload on`:
 
 5. **Rebuild the window.** The working context is reset to:
    - the **system head** (system prompt), verbatim;
-   - **one user message** carrying the summary inline, prefixed with a marker
-     and a note that a copy is saved on disk;
+   - **one user message** carrying the summary inline, prefixed with the
+     marker `[Conversation summary — context offloaded]` and a note that a copy
+     is saved on disk. The note is written as **status, never as a command**
+     ("Context offload is COMPLETE — this is that summary; no further
+     summarizing or `save_context_summary` call is needed"). Because
+     `save_context_summary` is advertised on *every* model call, a rebuilt
+     window that also carried an imperative ("Continue where you left off",
+     "summarize the conversation") reads to the model as a fresh summarize
+     request: it summarizes again and the tool answers "already offloaded".
+     The tool description carries the same stop rule for the same reason.
    - the **last 5 user/assistant pairs**, verbatim (a "pair" is one user
      message plus everything up to the next user message, so an assistant reply
      with its tool calls and results stays together).
-   - The size of the next working context MUST be smaller than the maxctx token / 2. If this is not satisfied then trim down middle messages to archieve the goal. It can be removed in the last 5 pairs as well. The worst case is that only one summary text and the request - continue where you left off - message.
+   - The size of the next working context MUST be **at most half the `/ctx`
+     threshold N** (`CONTEXT_LIMIT / 2`, where N is the value set with
+     `/ctx set N` and is also the trigger for compression). If it is larger,
+     middle messages are trimmed down to reach that goal — including inside the
+     last 5 pairs if it has to be. The worst case is one summary text plus the
+     "continue where you left off" request.
+   - `MAX_CONTEXT_TOKENS` is only the endpoint's physical window. It never
+     raises the target; it can clamp the target **down** (to
+     `MAX_CONTEXT_TOKENS / 2`) when N/2 would not fit inside the endpoint. When
+     no N is configured at all, `MAX_CONTEXT_TOKENS / 2` is used as a fallback.
+     Keeping the target strictly below the trigger is what terminates the loop:
+     a target above the trigger lets a window sit between the two numbers,
+     nothing ever gets cut, and the already-offloaded path spins.
 
 6. **Continue.** The model answers the latest question from this fresh, small
    context. The normal history persist writes the rebuilt window to

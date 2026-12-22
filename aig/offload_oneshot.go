@@ -155,6 +155,14 @@ func deterministicSummaryFor(rest []Message) string {
 func compressOffloadWindowInPlace(ctx context.Context, config Config, msgs []Message, why string) []Message {
 	target := offloadTargetTokens(config)
 	if contextSize(msgs) <= target {
+		// Nothing to cut — but the CALLER only reached us because the window
+		// is over its own trigger budget, so this attempt makes no progress
+		// either. Spend a try anyway: without it offloadCompressBudgetExhausted
+		// never fires and the caller's `continue` re-enters with an identical
+		// window — the livelock. (offloadTargetTokens now also clamps target
+		// under the trigger budget, so this path should be unreachable; the
+		// counter is the belt-and-braces guard.)
+		offloadSess.compressTries++
 		return msgs
 	}
 	system, rest := splitSystemHead(msgs)

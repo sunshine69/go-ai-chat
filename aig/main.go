@@ -1213,7 +1213,7 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 		fmt.Fprintln(os.Stderr, "  /autonudgedisabled <on|off>   - Disable the auto nudge feature")
 		fmt.Fprintln(os.Stderr, "  /offload <on|off>             - Context offload: at the budget, ask the model to")
 		fmt.Fprintln(os.Stderr, "                                  summarize in-place (no extra prefill), keep the")
-		fmt.Fprintln(os.Stderr, "                                  summary in memory and restart the window under maxctx/2.")
+		fmt.Fprintln(os.Stderr, "                                  summary in memory and restart the window under N/2 (half the /ctx budget).")
 		fmt.Fprintln(os.Stderr, "  /configdir dir://<newdir>     - Switch config directory (.aigdotenv and .aig/). If run from from start add prefix dir:// so we dont treat the / as next command. eg. aig /n /configdir dir:///home/user/aig1 /repl - Within a session it is not required. ~ will be expanded into home dir")
 		fmt.Fprintln(os.Stderr)
 		fmt.Fprintf(os.Stderr, "Curl mode: using curl http://localhost:%d as base for these below cmds\n", statServerPort)
@@ -1712,7 +1712,7 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 			fmt.Fprintln(os.Stderr, "  on  — at the context budget, append a short summarize instruction to the")
 			fmt.Fprintln(os.Stderr, "        LIVE context (keeps the llama.cpp prefix cache — no extra prefill),")
 			fmt.Fprintln(os.Stderr, "        keep the summary in memory and restart the window (system head +")
-			fmt.Fprintln(os.Stderr, "        summary + last turns, capped at maxctx/2). The normal in-band")
+			fmt.Fprintln(os.Stderr, "        summary + last turns, at most N/2 where N is the /ctx threshold). The normal in-band")
 			fmt.Fprintln(os.Stderr, "        compress-middle path is not run while offload is on.")
 			fmt.Fprintln(os.Stderr, "  off — use the default in-band context compression.")
 			return

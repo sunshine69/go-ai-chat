@@ -271,6 +271,7 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 					noteOffloadRebuild(true)
 					pendingOffloadInstruction = false
 					capturedOffloadSummary = ""
+					capturedOffloadPath = ""
 					continue
 				}
 				fmt.Fprintf(os.Stderr, "📊 Offload mode: ~%d tokens ≥ budget %d — asking the model to summarize in-place (once) ...\n",
@@ -683,6 +684,7 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 				if summary == "" {
 					summary = capturedOffloadSummary
 					capturedOffloadSummary = ""
+					capturedOffloadPath = ""
 				}
 				fmt.Fprintf(os.Stderr, "📊 Offload mode: model answered the instruction without the tool — rebuilding window in-place (~%d tokens)... ", estimateTokens(workingMsgs))
 				workingMsgs = rebuildOffloadWindow(ctx, config, workingMsgs, summary)
@@ -718,12 +720,15 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 			// offload flow.
 			if tc.Function.Name == offloadToolName {
 				var args struct {
-					Path    string `json:"path"` // legacy; ignored — summary is in-memory only
+					Path    string `json:"path"` // model-proposed artifact name (sanitized)
 					Summary string `json:"summary"`
 				}
 				_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
 				if strings.TrimSpace(args.Summary) != "" {
 					capturedOffloadSummary = args.Summary
+				}
+				if p := strings.TrimSpace(args.Path); p != "" {
+					capturedOffloadPath = p
 				}
 				// ONE-SHOT RULE: this window has already been offloaded — the
 				// summary is in place. A second save_context_summary call is the
@@ -739,6 +744,12 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 				// answer and continues.
 				if offloadAlreadyOffloaded() {
 					fmt.Fprintln(os.Stderr, "📊 Offload mode: save_context_summary called again — answering with 'already offloaded' (no second rebuild)")
+					// The mimic call's argument must NOT stay captured: we are not
+					// rebuilding from it, and a later pickOffloadSummary in this
+					// turn (overflow path, text-answer path) would resurrect this
+					// echoed summary as if it were a fresh one.
+					capturedOffloadSummary = ""
+					capturedOffloadPath = ""
 					workingMsgs = append(workingMsgs, Message{
 						Role:       "tool",
 						ToolCallID: tc.ID,
@@ -783,6 +794,7 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 				// later pickOffloadSummary in this turn cannot resurrect a
 				// stale summary.
 				capturedOffloadSummary = ""
+				capturedOffloadPath = ""
 				noteOffloadRebuild(offloadArmed(config))
 				foundAndExecToolCall = true
 				sessionStats.RecordToolCall(true)

@@ -20,15 +20,20 @@ type Config struct {
 	DebugLevel          string
 	MCPPermissions      map[string]string
 	ShowThinking        bool
-	ContextLimit        int    // max estimated tokens before trimming; 0 = disabled. Mid tool-call the burst ceiling is 2× this budget.
+	// ContextLimit is THE context-management knob N (set with `/ctx set N`):
+	// compression triggers at size >= N, mid tool-call the burst ceiling is 2×N,
+	// and every compression (in-band trim and offload rebuild) targets at most
+	// N/2. 0 disables proactive trimming.
+	ContextLimit int
 	BlockedTools        string // coma sep of tools name we dont want AI to see and use
 	AllowedTools        string // coma sep of regex patterns; when non-empty, ONLY matching tools are visible to the AI (from -allowed-tools)
 	MaxTokens           int
-	// MaxContextTokens is the endpoint's real context window size (llama-server
-	// -c / n_ctx). Used by the offload flow to size the rebuilt window
-	// (target = maxctx/2) and the summary token cap; 0 means unknown, in which
-	// case the ContextLimit budget is used as the window proxy. Loaded from
-	// MAX_CONTEXT_TOKENS in .aigdotenv.
+	// MaxContextTokens is the endpoint's PHYSICAL context window (llama-server
+	// -c / n_ctx). It is NOT a size knob: it never raises the compression target
+	// (always N/2, N = ContextLimit), it can only clamp the target DOWN when N/2
+	// would not fit in the window, and it bounds the summary token cap. 0 means
+	// unknown, in which case ContextLimit stands in as the window proxy. Loaded
+	// from MAX_CONTEXT_TOKENS in .aigdotenv.
 	MaxContextTokens  int
 	MaxRepeatPattern  int
 	AutoNudgeDisabled bool
