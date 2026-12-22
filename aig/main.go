@@ -145,6 +145,12 @@ func main() {
 			break
 		}
 	}
+	// A config directory given on the command line (/configdir) switches the
+	// process to that directory BEFORE any config or context is read, so the
+	// settings and the resumable context both come from (and are written back
+	// to) that directory. resolveConfigDir consumes the token so the later
+	// command loop does not process /configdir a second time.
+	resolveConfigDir()
 	config = loadConfig()
 	if allowedTools != "" {
 		config.AllowedTools = allowedTools
@@ -168,8 +174,15 @@ func main() {
 		}
 	}()
 
-	aigDir := filepath.Join(homeDir, ".aig")
-	_ = os.MkdirAll(aigDir, 0755)
+	// Only create the .aig context directory when this run will persist anything
+	// (interactive mode, or a non-interactive run with a /configdir). A plain
+	// ephemeral one-shot leaves no trace on disk: no .aigdotenv and no .aig/.
+	// getLatestContextPath and saveHistoryOf both cope with a missing directory.
+	persistsSession := len(os.Args) == 1 || configDirGiven
+	if persistsSession {
+		aigDir := filepath.Join(homeDir, ".aig")
+		_ = os.MkdirAll(aigDir, 0755)
+	}
 
 	if sport := os.Getenv("STAT_SERVER_PORT"); sport != "" {
 		if _port, err := strconv.Atoi(sport); err == nil {
@@ -212,16 +225,25 @@ func main() {
 		runMode = handleNonInteractive(config)
 	}
 
-	if runMode != "nonit" {
+	// Persist the session when it belongs to a durable config directory:
+	//   * interactive mode always persists (to homeDir), and
+	//   * non-interactive mode persists only when a /configdir was supplied on
+	//     the command line. A plain one-shot (no /configdir) stays ephemeral —
+	//     no settings file and no context file are written.
+	// runMode == "nonit" means handleNonInteractive ran to completion without
+	// dropping into the REPL; it is skipped here because the save is handled by
+	// the configDirGiven branch above when relevant.
+	shouldSave := runMode != "nonit" || configDirGiven
+	if shouldSave {
 		saveConfig()
 		if currentContextPath != "" {
 			if err := saveHistory(); err != nil {
 				fmt.Fprintf(os.Stderr, "Warning: Could not save history: %v\n", err)
 			}
 		}
-		if activeMCP != nil {
-			activeMCP.Close()
-		}
+	}
+	if activeMCP != nil {
+		activeMCP.Close()
 	}
 }
 
@@ -236,13 +258,100 @@ func handleNonInteractive(config *Config) (runmode string) {
 		return
 	}
 
+	// doAsk runs a single conversation turn (the body of /ask). It is shared by
+	// the /ask branch and the REPL handoff so both behave identically. The
+	// returned string reports whether the turn ended the run early (an error or
+	// a /repl request); an empty string means "continue".
+	doAsk := func(question string) (stop bool) {
+		ctx, cancel := context.WithCancel(context.Background())
+		sigChan := make(chan os.Signal, 1)
+		signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+		go func() {
+			<-sigChan
+			fmt.Print("\n⏹️  Interrupted. Stopping response...\n")
+			cancel()
+		}()
+
+		if currentContextPath == "" {
+			newContextName := generateContextName(question)
+			currentContextPath = filepath.Join(homeDir, ".aig", newContextName)
+		}
+
+		userMsg := buildUserMessage(question, nil)
+
+		baseLen := len(history)
+		history = append(history, Message{Role: "user", Content: userMsg})
+		sessionStats.BeginInteraction()
+		ans, thinking, l_history, err := askAI(ctx, *config, history, true)
+		sessionStats.EndInteraction()
+		signal.Stop(sigChan)
+		cancel()
+
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "\n❌ End Turn Error: %v\n", err)
+			// Ctrl-C here used to discard the question outright. Keep it plus
+			// the partial answer/reasoning in the in-memory history so a chained
+			// /ask or /repl still sees what was asked; a turn that produced
+			// nothing is rolled back so a retry starts clean.
+			if turnProducedSomething(ans, thinking, ctx.Err() != nil) {
+				commitInterruptedTurn(&history, l_history, ans, thinking, false)
+			} else {
+				rollbackFailedTurn(&history, l_history, baseLen)
+			}
+			return true
+		}
+		history = append(l_history, Message{
+			Role:     "assistant",
+			Content:  ans,
+			Thinking: thinking,
+		})
+		// Decide on the window askAI actually sent (l_history): when it
+		// offloaded mid-turn the rebuilt window is already inside it and
+		// must not be compressed a second time. Same rule as the other
+		// REPL sites.
+		if shouldTrim(*config, contextSize(l_history), false) {
+			fmt.Fprintf(os.Stderr, "📊 History ~%d tokens over budget %d — compressing…\n",
+				contextSize(l_history), trimBudget(*config))
+			history = trimContext(ctx, *config, l_history)
+		} else {
+			history = l_history
+		}
+		return false
+	}
+
+	// Scan ahead to find the index of the FIRST terminal command — an ask
+	// (/ask, /question, /c, /chat) or /repl. Requirement (3): a non-interactive
+	// run must end with an ask, so the question is the real payload of the run
+	// and any commands before it are setup. /repl is also a valid terminator: it
+	// hands the run off to the interactive shell, so a line like
+	//   aig /configdir /tmp/x /n /repl
+	// sets things up and then opens the REPL instead of erroring out. We honour
+	// the first terminal command and treat everything from there on as its input.
+	termIdx := -1
+	for k, a := range args {
+		if isCommandToken(a) {
+			switch baseCmd(a) {
+			case "/ask", "/question", "/c", "/chat", "/repl":
+				termIdx = k
+			}
+			if termIdx >= 0 {
+				break
+			}
+		}
+	}
+	if termIdx < 0 {
+		fmt.Fprintln(os.Stderr, "❌ Non-interactive mode requires a final /ask (or /question) command, or /repl to open the shell.")
+		fmt.Fprintln(os.Stderr, "   Example: aig /m qwen4 /url http://host:11434 /ask \"hello\"")
+		return
+	}
+
 	i := 0
 	for i < len(args) {
 		arg := args[i]
 
-		isCommand := strings.HasPrefix(arg, "/") && !strings.HasPrefix(arg, "./") && !strings.HasPrefix(arg, "../")
-
-		if !isCommand {
+		if !isCommandToken(arg) {
+			// A bare (non-command) token before the first /ask is not allowed —
+			// arguments must start with /.
 			fmt.Fprintf(os.Stderr, "⚠️  Unexpected argument (not a command): %s\n", arg)
 			i++
 			continue
@@ -251,83 +360,49 @@ func handleNonInteractive(config *Config) (runmode string) {
 		cmd := arg
 		i++
 
-		switch cmd {
-		case "/repl":
-			config.ShowThinking = os.Getenv("SHOW_THINKING") == "on"
-			runREPL()
-			runmode = ""
-			return
-
-		case "/c", "/chat", "/ask", "/question":
-			if i >= len(args) {
-				fmt.Fprintln(os.Stderr, "❌ No question provided after", cmd)
+		// The first terminal command ends the non-interactive part of the run:
+		// for an ask, everything from here on is its question; for /repl, hand
+		// off to the interactive shell. After an ask the run-mode flag stays
+		// "nonit" so main() performs the configdir-gated save; after /repl it is
+		// cleared so main() does the interactive-style save instead.
+		if termIdx == i-1 {
+			switch baseCmd(cmd) {
+			case "/repl":
+				// Hand off to a standard interactive session. The non-interactive
+				// entry point forced ShowThinking off and auto-nudge on; restore
+				// the values a plain "aig" (no-arg) run would have so this is a
+				// normal REPL and not a special variant.
+				config.ShowThinking = os.Getenv("SHOW_THINKING") == "" || os.Getenv("SHOW_THINKING") == "on"
+				config.AutoNudgeDisabled = os.Getenv("AUTONUDGE_DISABLED") == "on"
+				runREPL()
+				runmode = ""
 				return
-			}
-			rawQuestion := strings.Join(args[i:], " ")
-			i = len(args)
-
-			question, inlineContent := extractInlineFiles(rawQuestion)
-
-			ctx, cancel := context.WithCancel(context.Background())
-			sigChan := make(chan os.Signal, 1)
-			signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-			go func() {
-				<-sigChan
-				fmt.Print("\n⏹️  Interrupted. Stopping response...\n")
-				cancel()
-			}()
-
-			if currentContextPath == "" {
-				newContextName := generateContextName(question)
-				currentContextPath = filepath.Join(homeDir, ".aig", newContextName)
-			}
-
-			userMsg := buildUserMessage(question, inlineContent)
-
-			baseLen := len(history)
-			history = append(history, Message{Role: "user", Content: userMsg})
-			sessionStats.BeginInteraction()
-			ans, thinking, l_history, err := askAI(ctx, *config, history, true)
-			sessionStats.EndInteraction()
-			signal.Stop(sigChan)
-			cancel()
-
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "\n❌ End Turn Error: %v\n", err)
-				// Ctrl-C here used to discard the question outright. Keep it plus
-				// the partial answer/reasoning in the in-memory history so a chained
-				// /ask or /repl still sees what was asked; one-shot mode writes no
-				// context file. A turn that produced nothing is rolled back.
-				if turnProducedSomething(ans, thinking, ctx.Err() != nil) {
-					commitInterruptedTurn(&history, l_history, ans, thinking, false)
-				} else {
-					rollbackFailedTurn(&history, l_history, baseLen)
+			case "/ask", "/question", "/c", "/chat":
+				if i >= len(args) {
+					fmt.Fprintln(os.Stderr, "❌ No question provided after", cmd)
+					return
 				}
-				return
+				rawQuestion := strings.Join(args[i:], " ")
+				i = len(args)
+				question, _ := extractInlineFiles(rawQuestion)
+				if doAsk(question) {
+					return
+				}
+				continue
 			}
-			history = append(l_history, Message{
-				Role:     "assistant",
-				Content:  ans,
-				Thinking: thinking,
-			})
-			// Decide on the window askAI actually sent (l_history): when it
-			// offloaded mid-turn the rebuilt window is already inside it and
-			// must not be compressed a second time. Same rule as the other
-			// REPL sites.
-			if shouldTrim(*config, contextSize(l_history), false) {
-				fmt.Fprintf(os.Stderr, "📊 History ~%d tokens over budget %d — compressing…\n",
-					contextSize(l_history), trimBudget(*config))
-				history = trimContext(ctx, *config, l_history)
-			} else {
-				history = l_history
-			}
+		}
+
+		switch cmd {
+		case "/exit", "/q":
+			// Explicit stop before the terminal command was reached: nothing to
+			// do, exit.
+			return
 
 		default:
 			var cmdArgs []string
 			for i < len(args) {
 				next := args[i]
-				nextIsCommand := strings.HasPrefix(next, "/") && !strings.HasPrefix(next, "./") && !strings.HasPrefix(next, "../")
-				if nextIsCommand {
+				if isCommandToken(next) {
 					break
 				}
 				cmdArgs = append(cmdArgs, next)
@@ -337,10 +412,34 @@ func handleNonInteractive(config *Config) (runmode string) {
 			if len(cmdArgs) > 0 {
 				fullCmd = cmd + " " + strings.Join(cmdArgs, " ")
 			}
-			handleCommand(fullCmd, &history, true)
+			// Every slash command is routed through handleCommand so non-
+			// interactive mode supports the same commands as the REPL. The
+			// nonInteractive flag tells handleCommand whether to persist as it
+			// goes: when a /configdir was supplied the run is a durable scripted
+			// session, so we pass false and commands behave exactly as in the
+			// REPL (inline saveConfig, /save, /use, /s all work). Without a
+			// configdir the run stays ephemeral, so we pass true and nothing is
+			// written per command; main() then writes nothing either.
+			handleCommand(fullCmd, &history, !configDirGiven)
 		}
 	}
 	return
+}
+
+// isCommandToken reports whether a non-interactive argument token is a command
+// (starts with "/") rather than a path-like value. "./" and "../" prefixes are
+// treated as paths, not commands, matching the original parser.
+func isCommandToken(arg string) bool {
+	return strings.HasPrefix(arg, "/") && !strings.HasPrefix(arg, "./") && !strings.HasPrefix(arg, "../")
+}
+
+// baseCmd returns the command name of a token, dropping any attached argument
+// (e.g. "/configdir=." -> "/configdir"). For plain tokens it returns the token.
+func baseCmd(token string) string {
+	if idx := strings.Index(token, "="); idx > 0 && isCommandToken(token) {
+		return token[:idx]
+	}
+	return token
 }
 
 // ---------------------------------------------------------------------------

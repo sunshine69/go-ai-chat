@@ -37,6 +37,15 @@ func loadDotEnv() {
 	fmt.Fprintf(os.Stderr, "Loading config from homeDir: %s\n", homeDir)
 	homeEnv, _ := godotenv.Read(homeDir + "/.aigdotenv")
 	for k, v := range homeEnv {
+		// The .aigdotenv is the persisted baseline, but it must not clobber a
+		// value that is already present in the process environment (a real shell
+		// export, or anything set before config load). Those take precedence, so
+		// we only fill in keys that are not set yet. Command-line options are
+		// applied later (in the command loop / persistConfigParam) and therefore
+		// win over everything here.
+		if _, exists := os.LookupEnv(k); exists {
+			continue
+		}
 		if err := os.Setenv(k, v); err != nil {
 			fmt.Fprintln(os.Stderr, err.Error())
 		}
@@ -198,6 +207,12 @@ var (
 	homeDir              string
 	config               *Config
 	currentContextPath   string
+	// configDirGiven records whether a config directory was supplied on the
+	// command line (the /configdir command). When it is set, the session is
+	// persisted to that directory: the .aigdotenv settings and the .aig/ context
+	// file are saved on exit. Without it nothing is persisted to disk (one-shot
+	// runs stay ephemeral), matching the original behaviour.
+	configDirGiven bool
 	repeatedPatternCount int
 	// Global MCP client (single active connection)
 	activeMCP *ResilientMCPClient
@@ -213,6 +228,67 @@ func init() {
 	} else {
 		homeDir, _ = os.UserHomeDir()
 	}
+}
+
+// resolveConfigDir scans os.Args for a config directory given on the command
+// line and, when found, switches the process to use it as homeDir BEFORE any
+// config or context is read. It returns the config directory ("" when none was
+// given) so the caller can decide whether the session must be persisted.
+//
+// Both the command form "/configdir <dir>" (the leading slash consumed by the
+// token that follows) and "/configdir dir://<dir>" are accepted. The token is
+// consumed so the rest of the argument parsing never sees it — otherwise
+// handleCommand would run /configdir a second time and re-load config/context
+// a second time. When a directory is supplied, configDirGiven is set to true
+// so the session (settings + context file) is saved to that directory on exit.
+func resolveConfigDir() string {
+	args := os.Args
+	for i, arg := range args {
+		rest, ok := strings.CutPrefix(arg, "/configdir")
+		if !ok {
+			continue
+		}
+		var dir string
+		if t := strings.TrimSpace(rest); t != "" && !strings.HasPrefix(t, "/") {
+			// "/configdir=<dir>" — the value is glued to the command in this
+			// same token (starts with "=" or another non-slash char).
+			dir = strings.TrimPrefix(t, "=")
+			// Consume this token so handleCommand never sees /configdir again.
+			args = append(args[:i], args[i+1:]...)
+		} else if i+1 < len(args) {
+			// "/configdir <dir>" — the value is the next token. Remove both the
+			// command token and its value so neither is re-processed later.
+			dir = args[i+1]
+			args = append(args[:i], args[i+2:]...)
+		} else {
+			fmt.Fprintln(os.Stderr, "❌ /configdir requires a value")
+			os.Exit(1)
+		}
+		dir = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(dir), "dir://"))
+		if dir == "" {
+			fmt.Fprintln(os.Stderr, "❌ /configdir requires a non-empty directory")
+			os.Exit(1)
+		}
+		expanded, err := expandHomeDir(dir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "❌ Could not resolve config dir %q: %v\n", dir, err)
+			os.Exit(1)
+		}
+		absPath, err := filepath.Abs(expanded)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "❌ Could not resolve config dir %q: %v\n", dir, err)
+			os.Exit(1)
+		}
+		if err := os.MkdirAll(absPath, 0755); err != nil {
+			fmt.Fprintf(os.Stderr, "❌ Could not create config dir %q: %v\n", absPath, err)
+			os.Exit(1)
+		}
+		homeDir = absPath
+		configDirGiven = true
+		os.Args = args
+		return absPath
+	}
+	return ""
 }
 
 func saveHistoryToFile(history []Message, index int, filename string) error {

@@ -187,12 +187,20 @@ MCP (Model Context Protocol):
 One-shot / non-interactive mode (anything instead of /repl as the last arg):
   aig /ask <question>          ask once and exit; aliases: /c, /chat,
                                /question. Thinking output and auto-nudge are
-                               disabled automatically
+                               disabled automatically. The run MUST end with an
+                               ask command — earlier arguments are setup.
+  aig /m qwen4 /url <url> /ask "..."
+                               set model/endpoint, then ask — all slash commands
+                               work exactly as in the REPL
   aig /mcp <spec> /ask "..."   connect MCP first, then ask with tools available
+  aig /n /ask "..."            start a fresh session, then ask
   aig "plain question text"    NOT supported — arguments must start with /
   aig /new /repl               start the REPL after a fresh context
-  Note: in one-shot mode /save, /use and /s are no-ops, and no context file
-  is written unless a /repl follows
+  Note: a one-shot run is EPHEMERAL by default — no .aigdotenv and no context
+  file are written, so /save, /use and /s are no-ops. Add /configdir <dir> to
+  make it persistent: the settings and the context file are saved to that dir,
+  and re-running with the same /configdir resumes the previous session (use /n
+  to start a new one instead).
 
 Session, config and diagnostics:
   /configdir dir://<newdir>    switch the config directory (.aigdotenv and
@@ -200,7 +208,10 @@ Session, config and diagnostics:
                                is not treated as the next command, e.g.:
                                  aig /n /configdir dir:///home/user/aig1 /repl
                                Inside a session the prefix is not required;
-                               ~ expands to the home directory
+                               ~ expands to the home directory. On the command
+                               line a one-shot run with /configdir persists its
+                               settings and context to that dir and resumes them
+                               on the next run with the same /configdir.
   /jwt-secret <secret>         set the MCP auth secret inside a session
   /autonudgedisabled <on|off>  disable/enable the auto-nudge feature
   /offload <on|off>            context offload mode: at the budget, summarize
