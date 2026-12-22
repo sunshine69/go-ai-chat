@@ -184,6 +184,7 @@ func offloadTargetTokens(config Config) int {
 // the model for its summary, sized so the rebuilt window fits the target:
 //
 //	summary ≤ target − (system head + last kept pairs + header + tail slack)
+//
 // It measures the ACTUAL tail that will be kept (system head + the last
 // offloadKeepTurns user pairs, capped at half the target so the summary
 // always gets a fair share) and converts the remaining allowance to tokens.
@@ -239,13 +240,13 @@ func offloadToolDef() map[string]interface{} {
 	return map[string]interface{}{
 		"type": "function",
 		"function": map[string]interface{}{
-			"name":        offloadToolName,
+			"name": offloadToolName,
 			// The description has to carry the ONE-SHOT rule: this tool is
 			// advertised on every model call, so a window that was already
 			// rebuilt still offers it. Without the "do not call again" clause
 			// the model reads its own summary in context as "a summary is
 			// needed" and calls the tool a second time (the mimic loop).
-			"description": "Save the conversation summary for context offloading. Call this ONCE, and only when a [CONTEXT OFFLOAD] message instructs you to compress the context. If the context already contains a '[Conversation summary — context offloaded]' message, the offload is done: do NOT call this tool again and do NOT write another summary — just continue the user's request. Provide the full summary as 'summary' and a simple filename like 'context-YYYY-MM-DD.md' as 'path'.",
+			"description": fmt.Sprintf("Save the conversation summary for context offloading. Provide the full summary as 'summary' and a simple filename like 'context-YYYY-MM-DD.md' as 'path'. You can access previous summary in the directory %s. Do not call this tool again for the same conversation; it is one-shot.", homeDir),
 			"parameters": map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -279,7 +280,7 @@ func offloadInstruction(sizeLimit int) string {
 	// the message only carries what the model cannot see — the trigger, the
 	// cap, and the stop rule. Repeating "the tool is in your list" invites a
 	// tool-list search ("Do I have that tool?") instead of an immediate call.
-	return fmt.Sprintf(`[CONTEXT OFFLOAD] Context full. Call %s now, once, with a dense summary of this conversation (decisions, key facts, files, tool outcomes, open questions; cap ~%d tokens). Do nothing else.`, offloadToolName, sizeLimit)
+	return fmt.Sprintf(`[CONTEXT OFFLOAD] Context full. Call %s now, once, with a dense summary of this conversation (decisions, key facts, files, tool outcomes, open questions; cap ~%d tokens). You will be brough forward a new context with the summary you provided.`, offloadToolName, sizeLimit)
 }
 
 // offloadKeepTurns is how many of the newest user/assistant pairs are kept
@@ -720,7 +721,7 @@ func rebuildOffloadWindow(ctx context.Context, config Config, msgs []Message, su
 			// the append that would have done so never existed, so the guard
 			// was dead code, and stacking summaries is exactly what grew the
 			// folded window back toward the budget.)
-			rebuilt := concat(system, []Message{Message{Role: "user", Content: "[Conversation summary — context offloaded]\n" + newSum}})
+			rebuilt := concat(system, []Message{{Role: "user", Content: "[Conversation summary — context offloaded]\n" + newSum}})
 			rebuilt = concat(rebuilt, tail)
 			// The fold path returns the raw rebuild WITHOUT the size checks
 			// the fresh-rebuild path runs below. A fold that keeps a bloated
@@ -745,7 +746,7 @@ func rebuildOffloadWindow(ctx context.Context, config Config, msgs []Message, su
 		// so passing the enveloped text stacks the marker/budget note twice
 		// (measured: the summary message carried the marker 2 times).
 		bareExisting := stripSummaryEnvelope(existingSummary)
-		kept := concat(system, []Message{Message{Role: "user", Content: existingSummary}}, tail)
+		kept := concat(system, []Message{{Role: "user", Content: existingSummary}}, tail)
 		// Echo/no-op keeps the OLD summary and the tail verbatim — but if the
 		// window is still over budget, keeping everything verbatim guarantees
 		// the offload instruction fires AGAIN on the next iteration with no
@@ -834,12 +835,12 @@ func rebuildOffloadWindow(ctx context.Context, config Config, msgs []Message, su
 			// DONE and what to do with it; no imperative that can be
 			// misread as a summarize instruction.
 			Content: offloadSummaryMarker + "\n" +
-				fmt.Sprintf("(Context offload is COMPLETE — this is that summary; no further summarizing or save_context_summary call is needed. "+
-					"%s Answer the newest user message below from this summary plus the verbatim recent turns.)\n\n",
+				fmt.Sprintf("Context offload is COMPLETE — this is that SUMMARY; no further summarizing or save_context_summary call is needed.\n"+
+					"%s\n\n",
 					diskNote) + s,
 		}
 	}
-	rebuilt := concat(system, []Message{summaryMsg(summary)}, tail)
+	rebuilt := concat(system, []Message{summaryMsg(summary)}, append(tail, Message{Role: "user", Content: "Continue"}))
 
 	// Non-empty guarantee: never return an empty list.
 	if len(rebuilt) <= 1 {

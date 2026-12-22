@@ -43,22 +43,6 @@ func isPendingOffloadInstruction(m Message) bool {
 	return !containsOffloadResolvedMarker(t)
 }
 
-// rewriteOffloadInstructionResolved rewrites the LAST pending offload
-// instruction in msgs in place: pending marker → resolved marker. The turn
-// shape is preserved (the instruction keeps its place in the history), but
-// hasPendingOffloadInstruction no longer sees it. Returns true when a pending
-// instruction was found and rewritten.
-func rewriteOffloadInstructionResolved(msgs []Message) bool {
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if !isPendingOffloadInstruction(msgs[i]) {
-			continue
-		}
-		msgs[i].Content = rewriteResolvedText(extractText(msgs[i]))
-		return true
-	}
-	return false
-}
-
 // containsOffloadMarker reports whether t contains the pending marker but is
 // not a resolved note. Resolved notes are rewritten by the flow; a raw
 // pending marker anywhere else in the history is still pending.
