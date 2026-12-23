@@ -30,7 +30,7 @@ func TestLiveAISummary(t *testing.T) {
 	// Live tests target the test endpoint, never the user's
 	// .aigdotenv endpoint.
 	os.Setenv("OPENAI_URL", "http://192.168.20.52:11434/v1/chat/completions")
-	os.Setenv("OPENAI_MODEL", "qwen4-h")
+	os.Setenv("OPENAI_MODEL", "qwen4")
 
 	cfg := Config{
 		BaseURL:             u.Getenv("OPENAI_URL", "https://api.openai.com/v1/chat/completions"),

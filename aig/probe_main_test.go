@@ -20,7 +20,7 @@ func TestProbeStreamOnceShape(t *testing.T) {
 
 	cfg := Config{
 		BaseURL:      "http://192.168.20.52:11434/v1/chat/completions",
-		Model:        "qwen4-h",
+		Model:        "qwen4",
 		APIKey:       os.Getenv("OPENAI_API_KEY"),
 		MaxTokens:    40000,
 		ContextLimit: 40000,

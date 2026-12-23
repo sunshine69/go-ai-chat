@@ -21,7 +21,7 @@ func TestE2EOffloadProactiveTurn(t *testing.T) {
 	// Live tests target the test endpoint, never the user's
 	// .aigdotenv endpoint.
 	os.Setenv("OPENAI_URL", "http://192.168.20.52:11434/v1/chat/completions")
-	os.Setenv("OPENAI_MODEL", "qwen4-h")
+	os.Setenv("OPENAI_MODEL", "qwen4")
 	defer func() { homeDir = repoHome }()
 
 	msgs := []Message{{Role: "system", Content: "You are a helpful assistant."}}

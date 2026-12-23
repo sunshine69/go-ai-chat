@@ -23,11 +23,11 @@ func TestLiveOffloadToolCapture(t *testing.T) {
 	// Live tests target the test endpoint, never the user's
 	// .aigdotenv endpoint.
 	os.Setenv("OPENAI_URL", "http://192.168.20.52:11434/v1/chat/completions")
-	os.Setenv("OPENAI_MODEL", "qwen4-h")
+	os.Setenv("OPENAI_MODEL", "qwen4")
 	defer func() { homeDir = repoHome }()
 
 	baseURL := u.Getenv("OPENAI_URL", "")
-	model := u.Getenv("OPENAI_MODEL", "qwen4-h")
+	model := u.Getenv("OPENAI_MODEL", "qwen4")
 	if baseURL == "" {
 		t.Skip("no OPENAI_URL configured")
 	}

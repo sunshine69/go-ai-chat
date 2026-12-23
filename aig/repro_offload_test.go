@@ -3,11 +3,12 @@ package main
 import (
 	"context"
 	"fmt"
-	u "github.com/sunshine69/golang-tools/utils"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	u "github.com/sunshine69/golang-tools/utils"
 )
 
 // TestReproUserOverflowBudget reproduces the user's exact scenario:
@@ -20,7 +21,7 @@ func TestReproUserOverflowBudget(t *testing.T) {
 	homeDir = ".."
 	loadDotEnv()
 	os.Setenv("OPENAI_URL", "http://192.168.20.52:11434/v1/chat/completions")
-	os.Setenv("OPENAI_MODEL", "qwen4-h")
+	os.Setenv("OPENAI_MODEL", "qwen4")
 	defer func() { homeDir = repoHome }()
 
 	// ~44k tokens of fat history + one live user question.
@@ -39,7 +40,7 @@ func TestReproUserOverflowBudget(t *testing.T) {
 	cfg := Config{
 		BaseURL:          "http://192.168.20.52:11434/v1/chat/completions",
 		APIKey:           os.Getenv("OPENAI_API_KEY"),
-		Model:            "qwen4-h",
+		Model:            "qwen4",
 		MaxTokens:        40000, // = ContextLimit, like loadConfig
 		ContextLimit:     40000,
 		MaxContextTokens: 40000, // backend's real window
