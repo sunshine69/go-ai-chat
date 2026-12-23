@@ -840,7 +840,7 @@ func rebuildOffloadWindow(ctx context.Context, config Config, msgs []Message, su
 					diskNote) + s,
 		}
 	}
-	rebuilt := concat(system, []Message{summaryMsg(summary)}, append(tail, Message{Role: "user", Content: "Continue"}))
+	rebuilt := concat(system, []Message{summaryMsg(summary)}, tail)
 
 	// Non-empty guarantee: never return an empty list.
 	if len(rebuilt) <= 1 {
@@ -856,7 +856,7 @@ func rebuildOffloadWindow(ctx context.Context, config Config, msgs []Message, su
 
 	fmt.Fprintf(os.Stderr, "♻️  Context offloaded: %d msgs (~%d tok) → %d msgs (~%d tok; target <%d)\n",
 		len(msgs), contextSize(msgs), len(rebuilt), contextSize(rebuilt), target)
-	return rebuilt
+	return append(rebuilt, Message{Role: "user", Content: "Continue. DON'T summarize or call save_context_summary again; the context is already offloaded."})
 }
 
 // shrinkOffloadWindow cuts an over-budget offload window down to the target.
