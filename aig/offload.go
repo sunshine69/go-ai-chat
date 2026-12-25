@@ -246,17 +246,17 @@ func offloadToolDef() map[string]interface{} {
 			// rebuilt still offers it. Without the "do not call again" clause
 			// the model reads its own summary in context as "a summary is
 			// needed" and calls the tool a second time (the mimic loop).
-			"description": fmt.Sprintf("Save the conversation summary for context offloading. Provide the full summary as 'summary' and a simple filename like 'context-YYYY-MM-DD.md' as 'path'. You can access previous summary in the directory %s. Do not call this tool again for the same conversation; it is one-shot.", homeDir),
+			"description": fmt.Sprintf("Save the conversation summary for context offloading. Provide the summary and a simple filename like 'context-YYYY-MM-DD.md' as 'path'. Read previous summary in the directory %s if needed. Do not call this tool again for the same conversation", homeDir),
 			"parameters": map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
 					"summary": map[string]interface{}{
 						"type":        "string",
-						"description": "The complete compressed summary of the conversation: decisions, key facts, file paths, code, tool calls and outcomes, and open questions. Dense, no pleasantries.",
+						"description": "The complete summary of the conversation: decisions, key facts, file paths, code, tool calls and outcomes, and open questions",
 					},
 					"path": map[string]interface{}{
 						"type":        "string",
-						"description": "A simple filename for the durable copy of the summary, e.g. context-2025-06-06.md. No directories.",
+						"description": "filename to save the summary",
 					},
 				},
 				"required": []string{"summary"},

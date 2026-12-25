@@ -444,68 +444,32 @@ func askAI(ctx context.Context, config Config, msgs []Message, nonInteractive bo
 						return askAIReturn(accumulatedContent.String()+content, accumulatedThinking.String()+thinking, workingMsgs, err)
 					}
 					trimRetries++
-					fmt.Fprintln(os.Stderr, "\n> 🔁 [System Nudge]: Backend rejected the request as over its context — compressing and resending...")
-					if offloadArmed(config) && windowFull {
-						// The window really is at the budget, so the backend's
-						// overflow report is about OUR context. Offloading here
-						// is legitimate. (The !windowFull case is handled above
-						// as an output-cap nudge, and a backend overflow that
-						// contradicts our own measurement falls through to the
-						// deterministic compression below.)
-						// Offload mode: the backend reported overflow even though
-						// the proactive budget check already ran the in-place
-						// summarization turn. Two ways the summary can be missing
-						// here: the model never called the internal tool (no
-						// capture), or — the common infinite-loop case — the
-						// model answered the [CONTEXT OFFLOAD] instruction with
-						// TEXT instead of a tool call, the no-tool-call exit
-						// returned the turn, the next loop iteration re-appended
-						// ANOTHER instruction, and the overflowed history just
-						// got sent again. Break the cycle: rebuild the window
-						// NOW from whatever summary we have — tool-captured
-						// copy, the failed turn's partial content, or the
-						// structured fallback inside rebuildOffloadWindow.
-						if capturedOffloadSummary == "" && strings.TrimSpace(content) != "" {
-							// The turn died before the assistant message was
-							// appended; the model's text summary is the best
-							// material we have — use it.
-							capturedOffloadSummary = content
-						}
-						if offloadAlreadyOffloaded() {
-							// One-shot rule: the window has already been
-							// offloaded. A SECOND summarize round-trip here
-							// (offloadContext runs a dedicated model call) is
-							// what produced the endless overflow→rebuild
-							// cycles. The window already carries a summary —
-							// compress it in place, deterministically.
-							workingMsgs = compressOffloadWindowInPlace(ctx, config, workingMsgs,
-								fmt.Sprintf("overflow, but already offloaded (~%d tokens)", estimateTokens(workingMsgs)))
-							continue
-						}
-						fmt.Fprintf(os.Stderr, "📊 Offload mode: rebuilding context in-place (~%d tokens)... ", estimateTokens(workingMsgs))
-						workingMsgs = offloadContext(ctx, config, workingMsgs)
-						// offloadContext already records the one-shot and
-						// syncs the session; the sync here covers a rebuild
-						// that produced no summary message (deterministic
-						// fallback on an empty history) so the slot is spent
-						// either way.
-						noteOffloadRebuild(true)
-						fmt.Fprintln(os.Stderr, "done")
-						continue
-					}
-					// The backend reported overflow: compress and retry. The
-					// trim below runs unconditionally on this signal — the
-					// proactive budget check does not apply here.
+					fmt.Fprintln(os.Stderr, "\n> 🔁 [System Nudge]: Backend rejected the request as over its context — trimming deterministically and resending...")
+					// TRUST THE BACKEND. The endpoint just rejected the request
+					// as over ITS context window, so we do the recovery the same
+					// way regardless of the /offload setting: a FORCED,
+					// DETERMINISTIC in-band trim — exactly the "off off" auto
+					// trim — with NO AI summarize sub-call. The offload routine
+					// and the in-band AI summary both run a model round-trip
+					// against the very endpoint that is now full (it would reject
+					// the re-sent oversized prompt too), which is the
+					// chicken-and-egg loop. Also, our local contextSize
+					// under-counts what the server sees (it does not add the MCP
+					// tool schemas or per-request wire overhead), so a window
+					// that reads ~79k locally can still be over the server's
+					// limit — the reactive path must cut unconditionally, not
+					// gate on our own measurement or the offload budget.
 					before := fmt.Sprintf("%v", workingMsgs)
-					_trimContext()
+					workingMsgs = trimContext(ctx, config, workingMsgs, forceBackendOverflowTrim())
 					if fmt.Sprintf("%v", workingMsgs) == before {
-						// Compression changed NOTHING — the window is not what
-						// the backend thinks is too big (measured under budget,
-						// or nothing left worth cutting). Resending the same
-						// bytes is the infinite loop: give up on this turn
-						// instead of spinning.
-						fmt.Fprintf(os.Stderr, "\n> ❌ Compression made no change (~%d tokens, budget %d) — the window is not over budget. Ending turn instead of resending.\n",
-							contextSize(workingMsgs), trimBudget(config))
+						// The forced trim changed NOTHING — there is genuinely
+						// nothing left to cut (e.g. only a system head, or the
+						// whole window is the protected live exchange and even
+						// the truncation floor could not shrink it). Resending
+						// the same bytes is the infinite loop: give up on this
+						// turn instead of spinning.
+						fmt.Fprintf(os.Stderr, "\n> ❌ Forced trim made no change (~%d tokens) — nothing left to cut. Ending turn instead of resending.\n",
+							contextSize(workingMsgs))
 						finalizeTurn()
 						return askAIReturn(accumulatedContent.String()+content, accumulatedThinking.String()+thinking, workingMsgs, err)
 					}
@@ -1452,8 +1416,8 @@ func streamOnce(ctx context.Context, config Config, msgs []Message, quiet bool, 
 	// Tagged distinctly so askAI nudges for a shorter answer instead of
 	// compressing a window that may be far under budget (the offload runaway).
 	if serverOutputTruncated && len(toolCalls) == 0 {
-		fmt.Fprintln(os.Stderr, fmt.Sprintf("\n> 📏 [Watchdog] Output hit the max_tokens cap (%d) — asking for a shorter answer, context untouched (~%d tokens in window)",
-			config.MaxTokens, contextSize(msgs)))
+		fmt.Fprintf(os.Stderr, "\n> 📏 [Watchdog] Output hit the max_tokens cap (%d) — asking for a shorter answer, context untouched (~%d tokens in window)\n",
+			config.MaxTokens, contextSize(msgs))
 		return fullContent.String(), thinkingContent.String(), toolCalls, errOutputCapHit
 	}
 

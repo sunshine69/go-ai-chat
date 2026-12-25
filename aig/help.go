@@ -127,9 +127,11 @@ Context management:
   /ctx                         show the context limit and current usage
   /ctx set <N>|off             set context token limit (auto-trim when
                                exceeded; min 500) or disable the limit
-  /trimctx <idx|range|auto>    remove messages at index or range
+  /trimctx <idx|range|auto|force>
+                               remove messages at index or range
                                (e.g. 3-5, -1--3); "auto" uses the current
-                               compression
+                               compression; "force" trims deterministically
+                               to <=maxctx/2 with no AI summarize
 
 Model selection and tuning:
   /m <model>                   switch model (e.g. /m gpt-4). List models with

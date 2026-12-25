@@ -155,6 +155,210 @@ func computeTailStart(rest []Message) int {
 	return start
 }
 
+// trimOption tunes a single trimContext call. The zero value is the normal,
+// budget-driven, AI-assisted compression; options are how the forced,
+// backend-overflow recovery path opts out of that.
+type trimOption func(*trimContextFlags)
+
+// trimContextFlags holds the resolved options for one trimContext call.
+type trimContextFlags struct {
+	// force, when set, means the caller has ALREADY been rejected by the
+	// backend as over its context window. The trim then:
+	//   - runs DETERMINISTICALLY only — no AI summarize sub-call, because the
+	//     endpoint that just rejected the request would reject that too (it
+	//     re-sends the same oversized prompt);
+	//   - ignores the offload branch entirely (offload's summarize sub-call is
+	//     a model round-trip against the same full endpoint — the exact
+	//     chicken-and-egg that loops);
+	//   - aims for at most half the endpoint's PHYSICAL window
+	//     (MAX_CONTEXT_TOKENS/2), the largest target the endpoint can actually
+	//     accept, rather than the /ctx budget (which our local estimate
+	//     under-counts against the server — it does not include MCP tool
+	//     schemas and per-request overhead).
+	force bool
+}
+
+func newTrimContextFlags(opts ...trimOption) trimContextFlags {
+	var f trimContextFlags
+	for _, o := range opts {
+		if o != nil {
+			o(&f)
+		}
+	}
+	return f
+}
+
+// forceBackendOverflowTrim returns a trimOption that forces a deterministic,
+// no-AI in-band trim aimed at half the endpoint's physical window. It is the
+// option the backend-overflow recovery path passes to trimContext so a full
+// context is shrunk like the normal auto-trim (off off) instead of being handed
+// to the offload/summarize routine the endpoint can no longer serve.
+func forceBackendOverflowTrim() trimOption {
+	return func(f *trimContextFlags) { f.force = true }
+}
+
+// forceTrimContext is the deterministic backend-overflow recovery path: the
+// endpoint has REJECTED the request as over its context, so the window must be
+// shrunk WITHOUT any model round-trip (the endpoint is full — an AI summarize
+// sub-call would just be rejected too) and down to at most half the endpoint's
+// physical window. It reuses the SAME drop/truncate machinery as the normal
+// in-band compression, with the safe zone relaxed: when the backend says the
+// context is over, keeping the newest safePairs verbatim can keep the payload
+// over the limit, so if dropping the safe zone still cannot converge, the
+// truncation floor is allowed to cut into it — an over-budget window that the
+// backend rejects forever is worse than a trimmed live exchange.
+//
+// It NEVER calls the model and NEVER dispatches to the offload routine.
+func forceTrimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
+	// Target: at most half the endpoint's PHYSICAL window (the user's rule).
+	// MAX_CONTEXT_TOKENS is the number the backend actually rejects against
+	// (n_ctx); our local contextSize under-counts it (no MCP tool schemas, no
+	// per-message wire overhead), so the /ctx budget is NOT a safe target here.
+	// When a /ctx budget IS configured we clamp the target DOWN to ContextLimit/2
+	// as well, so the forced trim never lands above the proactive trigger — that
+	// would just re-enter the offload/summarize path on the next loop iteration.
+	// "At most maxctx/2" is the ceiling; the budget/2 keeps it under the trigger.
+	target := 0
+	if cfg.MaxContextTokens > 0 {
+		target = cfg.MaxContextTokens / 2
+	}
+	if b := trimBudget(cfg); b > 0 {
+		half := b / 2
+		if target <= 0 || half < target {
+			target = half
+		}
+	}
+	if target <= 0 {
+		// Neither knob configured: aim at ~60% of the current size so we still
+		// make progress toward whatever the backend considers full.
+		target = contextSize(msgs) * 3 / 5
+	}
+	if contextSize(msgs) <= target {
+		// Our estimate already sits under the forced target — but the backend
+		// disagrees (it counts what we do not). Shrink toward the target anyway
+		// using the deterministic floor so we hand the backend a smaller prompt
+		// rather than the exact bytes it just rejected.
+		target = contextSize(msgs) * 3 / 5
+		if target < 1 {
+			target = 1
+		}
+	}
+
+	system, rest := splitSystemHead(msgs)
+	fmt.Fprintf(os.Stderr, "✂️  Backend reported context overflow (~%d tokens) — forced deterministic trim to <~%d tokens (no AI summarize) ... ",
+		contextSize(msgs), target)
+
+	if len(rest) == 0 {
+		// Nothing but a system head — nothing we can cut without emptying the
+		// request (the API rejects that). Return as-is; the caller reacts.
+		fmt.Fprintln(os.Stderr, "only a system head — nothing to trim")
+		return msgs
+	}
+
+	// Lift pins out so they survive the drop loop untouched (same as the normal
+	// path), then measure the rest.
+	restWork, pins, pinIdx := extractPinnedUnits(rest)
+	restOrigin := make([]int, len(restWork))
+	{
+		ri := 0
+		for i := range rest {
+			if !rest[i].Pinned {
+				restOrigin[ri] = i
+				ri++
+			}
+		}
+	}
+	rest = restWork
+
+	// Keep the head anchor (the first rest message, normally the original
+	// request) verbatim, then a small newest tail anchored on a user question.
+	head := rest[:min(keepHead, len(rest))]
+	tailStart := computeTailStart(rest)
+	if tailStart < len(head) {
+		tailStart = len(head)
+	}
+	middle := rest[len(head):tailStart]
+	tail := dropLeadingToolMsgs(rest[tailStart:])
+	if len(tail) == 0 && len(rest) > 0 {
+		tail = dropLeadingToolMsgs(rest[len(rest)-1:])
+		if len(tail) == 0 {
+			tail = rest[len(rest)-1:]
+		}
+	}
+
+	quiet := trimQuietOrphanWarnings
+	trimQuietOrphanWarnings = true
+
+	// 1. Deterministically summarize the middle (NO model call) — bounded by
+	//    construction, so it can never re-overflow the endpoint.
+	var summaryMsg Message
+	if len(middle) > 0 {
+		summary := buildChunkedStructuredSummary(middle)
+		if strings.TrimSpace(summary) == "" {
+			summary = buildStructuredSummary(middle)
+		}
+		summaryMsg = Message{Role: "user", Content: summary}
+	}
+
+	build := func(tl []Message) []Message {
+		parts := [][]Message{system, head}
+		if summaryMsg.Role != "" {
+			parts = append(parts, []Message{summaryMsg})
+		}
+		parts = append(parts, tl)
+		return concat(parts...)
+	}
+
+	trimmed := build(tail)
+
+	// 2. Drop the oldest tail units (never the head, the summary, or the
+	//    system) toward the target. Stop at a user boundary when one is
+	//    reachable so the live question survives.
+	for contextSize(trimmed) > target && len(tail) > 1 {
+		next := dropOldestFromTail(tail, 1)
+		if len(next) == len(tail) {
+			break // no progress
+		}
+		if next[0].Role != "user" && len(next) > 1 {
+			// Shrinking would strand a tool result / orphan the live exchange;
+			// stop before breaking pairing — the truncation floor below cuts
+			// oversized payloads instead.
+			break
+		}
+		tail = next
+		trimmed = build(tail)
+	}
+
+	// 3. Truncate oversized messages to reach the target. Protect the newest
+	//    user question first; if even that cannot converge (one giant tool
+	//    payload IS the live turn), fall back to protecting only the system +
+	//    head so the floor can cut the fat payload — the backend rejected the
+	//    window, so shrinking beats being rejected forever.
+	protectedFrom := len(system) + len(head)
+	if summaryMsg.Role != "" {
+		protectedFrom++
+	}
+	protectedFrom += len(tail)
+	if idx := lastUserIndex(tail); idx >= 0 {
+		protectedFrom = len(system) + len(head)
+		if summaryMsg.Role != "" {
+			protectedFrom++
+		}
+		protectedFrom += idx
+	}
+	trimmed = truncateToTarget(trimmed, target, protectedFrom)
+	if contextSize(trimmed) > target {
+		// Still over: cut everything after the system head + head anchor.
+		trimmed = truncateToTarget(trimmed, target, len(system)+len(head))
+	}
+
+	trimQuietOrphanWarnings = quiet
+
+	out := restorePinnedUnits(trimmed, pins, pinIdx, restOrigin)
+	fmt.Fprintf(os.Stderr, "done (~%d tokens)\n", contextSize(out))
+	return out
+}
+
 // trimContext compresses the middle of the conversation when the token budget
 // is exceeded.
 //
@@ -169,7 +373,17 @@ func computeTailStart(rest []Message) int {
 //  5. On timeout or failure, fall back to buildStructuredSummary — a fast,
 //     deterministic structured summary that extracts roles, tool calls, and
 //     content snippets without any network call.
-func trimContext(ctx context.Context, cfg Config, msgs []Message) []Message {
+//
+// The variadic `opts` carry forced-trim options (see trimOption). Pass
+// forceBackendOverflowTrim() on the backend-overflow recovery path: the
+// endpoint has REJECTED the request as over its context, so the window MUST be
+// shrunk deterministically (no AI summarize sub-call, which the full endpoint
+// would also reject) down to at most half the endpoint's physical window.
+func trimContext(ctx context.Context, cfg Config, msgs []Message, opts ...trimOption) []Message {
+	tcf := newTrimContextFlags(opts...)
+	if tcf.force {
+		return forceTrimContext(ctx, cfg, msgs)
+	}
 	// Offload mode (/offload on) replaces the in-band compression entirely:
 	// summarize the whole conversation in memory via the internal tool and
 	// restart the window to system head + summary + the last few turns.

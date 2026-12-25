@@ -789,8 +789,10 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 
 	case "/trimctx":
 		if arg == "" {
-			fmt.Fprintln(os.Stderr, "Usage: /trimctx <index> or /trimctx <start-end> or auto auto will sue the current compression")
+			fmt.Fprintln(os.Stderr, "Usage: /trimctx <index> or /trimctx <start-end> or auto or force")
 			fmt.Fprintln(os.Stderr, "Example: /trimctx 3-5 or /trimctx -1--3")
+			fmt.Fprintln(os.Stderr, "  auto  — compress only when at the /ctx budget (normal auto-trim)")
+			fmt.Fprintln(os.Stderr, "  force — deterministic trim to <= maxctx/2, NO AI summarize (backend-overflow recovery)")
 			return
 		}
 		if arg == "auto" {
@@ -804,6 +806,17 @@ func handleCommand(text string, history *[]Message, nonInteractive bool) {
 				return
 			}
 			*history = trimContext(context.TODO(), *config, *history)
+			return
+		}
+		if arg == "force" {
+			// Forced deterministic trim — the same routine the backend-overflow
+			// recovery path uses: shrink to at most maxctx/2 (or ContextLimit/2
+			// when lower), NO AI summarize sub-call, regardless of /offload.
+			// Use this when the endpoint is full and you want to reclaim context
+			// without asking the model (which the full endpoint would reject).
+			size := contextSize(*history)
+			*history = trimContext(context.TODO(), *config, *history, forceBackendOverflowTrim())
+			fmt.Fprintf(os.Stderr, "✅ Forced trim: ~%d → ~%d tokens\n", size, contextSize(*history))
 			return
 		}
 
